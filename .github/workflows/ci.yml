@@ -23,6 +23,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
         run: cargo test --workspace --all-targets --locked
+      - name: Run workspace tests with zstd
+        run: cargo test --workspace --all-targets --locked --features zstd
 
   msrv:
     name: MSRV (Rust 1.75) & Postgres feature check
@@ -49,8 +51,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run clippy (postgres feature)
-        run: cargo clippy --workspace --all-targets --locked --features textcas-store/postgres,textcas-cli/postgres -- -D warnings
+      - name: Run clippy (all features)
+        run: cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
 
   postgres:
     name: PostgreSQL 17 & Cross-language Interop

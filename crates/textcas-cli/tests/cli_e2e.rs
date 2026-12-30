@@ -1969,3 +1969,63 @@ fn json_contracts_for_completions_arg_errors_log_missing_and_config_fallback_and
         assert_eq!(mode, 0o600, "expected 0600 permissions on config.toml, got {:o}", mode);
     }
 }
+
+#[test]
+fn compressed_chunk_read_and_reuse_errors() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("compressed.db");
+    let invoke = |args: &[&str]| {
+        let mut base = vec![
+            "--backend",
+            "sqlite",
+            "--store",
+            path.to_str().unwrap(),
+            "--scope",
+            "s",
+            "--json",
+        ];
+        base.extend_from_slice(args);
+        run_cli(&base)
+    };
+    let raw = "a".repeat(300);
+    let save = ["save", "doc", "--text", &raw];
+    assert!(invoke(&save).status.success());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    // TextCAS v1 envelope + a real level-3 zstd frame of 300 ASCII 'a' bytes.
+    // Keep it independent of the decoder feature so both builds use identical bytes.
+    let mut encoded=b"\xffTCZ\x01\x2c\x01\x00\x00\x28\xb5\x2f\xfd\x60\x2c\x00\x4d\x00\x00\x10\x61\x61\x01\x00\x27\x2a\xc0\x02".to_vec();
+    let replace = |bytes: &[u8]| {
+        assert_eq!(
+            conn.execute("UPDATE chunks SET data=?1,size=length(?1)", [bytes])
+                .unwrap(),
+            1
+        )
+    };
+    replace(&encoded);
+    let get = ["get", "doc"];
+    let assert_error = |args: &[&str], code: i32, kind: &str| {
+        let out = invoke(args);
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], kind);
+        assert_eq!(err["code"], code);
+    };
+    // Workspace builds can enable the dependency feature through feature unification.
+    if invoke(&get).status.success() {
+        assert!(invoke(&["verify", "doc"]).status.success());
+        encoded[9] ^= 1;
+        replace(&encoded);
+        for args in [&get[..], &["verify", "doc"], &save[..]] {
+            assert_error(args, 5, "integrity_error");
+        }
+    } else {
+        assert!(!cfg!(feature = "zstd"));
+        assert_error(&get, 1, "feature_disabled");
+        assert_error(&save, 1, "feature_disabled");
+    }
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM manifests", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
