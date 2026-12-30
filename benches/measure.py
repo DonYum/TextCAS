@@ -1,17 +1,17 @@
 """Run each case in a fresh process. Save raw samples and summary rows."""
+import argparse
 import hashlib
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
-from samples import ROOT, SIZES, SOURCES, sample
+from samples import ROOT, SIZES, SOURCES, edit, sample
 
 BASE = ROOT / "benches"
-OUT = BASE / "target" / "results"
-BIN = BASE / "target" / "release" / "textcas-bench"
+OUT = Path(os.environ.get("BENCH_RESULTS_DIR", BASE / "target" / "results")).resolve()
+BIN = Path(os.environ.get("BENCH_BIN", BASE / "target" / "release" / "textcas-bench")).resolve()
 FROZEN_DIR = Path(os.environ["BENCH_SAMPLES_DIR"]) if os.environ.get("BENCH_SAMPLES_DIR") else None
 
 
@@ -29,26 +29,35 @@ def save(group, data):
         print(json.dumps(data), file=f)
 
 
-def core():
+def core(local=False, only=None):
+    group = "local" if local else "core"
     for kind in SOURCES:
         for size in SIZES:
-            path = OUT / f"{kind}-{size}"
+            name = f"{kind}-{size}"
+            if only and name != only:
+                continue
+            path = OUT / (name + ("-local" if local else ""))
             if FROZEN_DIR is not None:
-                a = (FROZEN_DIR / f"{kind}-{size}").read_bytes()
-                b = (FROZEN_DIR / f"{kind}-{size}.edit").read_bytes()
+                a = (FROZEN_DIR / name).read_bytes()
+                suffix = ".local" if local else ".edit"
+                b = (FROZEN_DIR / (name + suffix)).read_bytes()
+                if len(a) != size or b != edit(a, 100 if local else size // 100):
+                    raise ValueError(f"invalid frozen input: {name}{suffix}")
             else:
-                a, b = sample(kind, size)
+                a, b = sample(kind, size, 100 if local else None)
             path.write_bytes(a)
             Path(f"{path}.edit").write_bytes(b)
             for shape in ("flat", "tree"):
-                print("core", path.name, shape, flush=True)
+                print(group, path.name, shape, flush=True)
                 row = measure(BIN, "core", path, shape)
                 folder = BASE / "target" / "criterion" / f"{path.name}-{shape}"
                 for metric in ("first", "edit", "plan", "execute", "diff", "raw", "zstd"):
                     s = json.loads((folder / metric / "new/sample.json").read_text())
                     row[metric + "_ns"] = [t / i for t, i in zip(s["times"], s["iters"])]
-                save("core", dict(kind=kind, size=size, shape=shape, **row))
-            if size in (100_000, 1_000_000):
+                save(group, dict(kind=kind, size=size, shape=shape,
+                                 original_sha256=hashlib.sha256(a).hexdigest(),
+                                 edited_sha256=hashlib.sha256(b).hexdigest(), **row))
+            if not local and size in (100_000, 1_000_000):
                 expected = None
                 for lang, command in [("Rust", [BIN, "cross", path, "flat"]),
                                       ("Go", [BASE / "target/cross-go", path]),
@@ -80,12 +89,19 @@ def storage():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("core", "local", "storage"))
+    names = [f"{kind}-{size}" for kind in SOURCES for size in SIZES]
+    parser.add_argument("sample", nargs="?", choices=names)
+    args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
-    if sys.argv[1] == "core":
-        for group in ("core", "cross"):
-            (OUT / f"{group}.jsonl").write_text("")
-        core()
-    elif sys.argv[1] == "storage":
+    if args.mode == "storage":
+        if args.sample:
+            parser.error("storage does not accept a text sample")
         storage()
     else:
-        raise SystemExit("expected core or storage")
+        local = args.mode == "local"
+        groups = ("local",) if local else ("core", "cross")
+        for group in groups:
+            (OUT / f"{group}.jsonl").write_text("")
+        core(local, args.sample)
