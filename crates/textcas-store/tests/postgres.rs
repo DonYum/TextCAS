@@ -410,4 +410,149 @@ async fn postgres_lifecycle_gc_and_cross_backend_export_import() {
     assert_eq!(del_scope.deleted_documents, 1);
     assert!(cas_pg.list_documents(scope).await.unwrap().is_empty());
     cas_pg.verify_scope(other_scope).await.unwrap();
+
+    // Regression 1: concurrent old-orphan reuse vs GC (both 0ms and 100ms min_age) on separate
+    // PostgreSQL connections MUST NEVER drop a reused chunk!
+    let race_scope = "pg-gc-reuse-race";
+    let pg_writer = PostgresStore::connect(&url).await.unwrap();
+    let cas_writer = TextCas::new(pg_writer.clone(), pg_writer.clone());
+    for (round, min_age) in [
+        (0usize, Duration::ZERO),
+        (1, Duration::ZERO),
+        (2, Duration::from_millis(100)),
+        (3, Duration::from_millis(100)),
+    ] {
+        let reused_body = format!(
+            "# PG Reuse {}\n\n{}\n",
+            round,
+            format!("pg-reuse-{}-", round).repeat(40)
+        );
+        cas_writer
+            .save_version(
+                race_scope,
+                &format!("seed-{round}"),
+                &reused_body,
+                SaveOptions::default(),
+            )
+            .await
+            .unwrap();
+        cas_writer
+            .delete_document(race_scope, &format!("seed-{round}"))
+            .await
+            .unwrap();
+        if !min_age.is_zero() {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+        }
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+        let gc_task = {
+            let c = cas_pg.clone();
+            tokio::spawn(async move {
+                b1.wait().await;
+                c.gc(
+                    race_scope,
+                    GcOptions {
+                        dry_run: false,
+                        min_age,
+                    },
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let write_task = {
+            let c = cas_writer.clone();
+            let body = reused_body.clone();
+            let doc = format!("live-{round}");
+            tokio::spawn(async move {
+                b2.wait().await;
+                c.save_version(race_scope, &doc, &body, SaveOptions::default())
+                    .await
+                    .unwrap()
+            })
+        };
+        let _ = gc_task.await.unwrap();
+        let _ = write_task.await.unwrap();
+        cas_pg.verify_scope(race_scope).await.unwrap();
+        assert_eq!(
+            cas_pg
+                .get_latest(race_scope, &format!("live-{round}"))
+                .await
+                .unwrap()
+                .text,
+            reused_body
+        );
+    }
+
+    // Regression 2: missing FastCDC tree root on PG aborts GC with zero deletions!
+    let tree_scope = "pg-gc-tree-fail-closed";
+    let cfg = ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        ..Default::default()
+    };
+    let cas_tree = TextCas::new(pg.clone(), pg.clone()).with_chunk_config(cfg);
+    let mut big_text = String::new();
+    for i in 0..120 {
+        big_text.push_str(&format!("pg-tree-{:04}-{}\n", i, "递归树节点保护测试。".repeat(4)));
+    }
+    let saved = cas_tree
+        .save_version(tree_scope, "big.md", &big_text, SaveOptions::default())
+        .await
+        .unwrap();
+    let root_hash = saved
+        .manifest
+        .entries
+        .iter()
+        .find_map(|e| match e {
+            textcas_core::ManifestEntry::Tree { hash, .. } => Some(hash.clone()),
+            _ => None,
+        })
+        .expect("expected FastCDC tree root");
+    let before_count = pg.chunk_stats(tree_scope).await.unwrap().unique_chunks;
+    assert!(before_count > 5);
+
+    let admin = std::env::var("TEXTCAS_TEST_ADMIN").unwrap();
+    let (admin_db, conn) = tokio_postgres::connect(&admin, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn);
+    let row = admin_db
+        .query_one(
+            "DELETE FROM textcas_chunks WHERE scope_id = $1 AND hash = $2 RETURNING size, body",
+            &[&tree_scope, &root_hash.as_str()],
+        )
+        .await
+        .unwrap();
+    let root_size: i64 = row.get(0);
+    let root_body: Vec<u8> = row.get(1);
+
+    assert!(
+        cas_tree
+            .gc(
+                tree_scope,
+                GcOptions {
+                    dry_run: false,
+                    min_age: Duration::ZERO,
+                },
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        pg.chunk_stats(tree_scope).await.unwrap().unique_chunks,
+        before_count - 1,
+        "GC must not delete child chunks when tree root is missing"
+    );
+
+    admin_db
+        .execute(
+            "INSERT INTO textcas_chunks (scope_id, hash, size, body) VALUES ($1, $2, $3, $4)",
+            &[&tree_scope, &root_hash.as_str(), &root_size, &root_body],
+        )
+        .await
+        .unwrap();
+    drop(admin_db);
+    driver.await.unwrap().unwrap();
+    cas_tree.verify_scope(tree_scope).await.unwrap();
 }

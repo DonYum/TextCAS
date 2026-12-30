@@ -2029,20 +2029,26 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
     ]);
     assert!(out.status.success());
 
-    // 1. Prune a.md keeping latest 2 versions (v2, v3) via CLI --dry-run then real
+    // 1. Prune a.md defaults to dry-run preview (zero side effects) when --execute is omitted!
     let dry_prune = run_cli(&[
         "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
-        "--json", "prune", "a.md", "--retain-latest", "2", "--dry-run",
+        "--json", "prune", "a.md", "--retain-latest", "2",
     ]);
     assert!(dry_prune.status.success());
     let dp: Value = serde_json::from_slice(&dry_prune.stdout).unwrap();
     assert_eq!(dp["dry_run"], true);
     assert_eq!(dp["pruned_versions"], 1);
     assert_eq!(dp["retained_versions"], 2);
+    // Still 3 versions in SQLite after default dry-run prune.
+    let log_before = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "--json", "log", "a.md",
+    ]);
+    assert_eq!(serde_json::from_slice::<Value>(&log_before.stdout).unwrap().as_array().unwrap().len(), 3);
 
     let real_prune = run_cli(&[
         "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
-        "--json", "prune", "a.md", "--retain-latest", "2",
+        "--json", "prune", "a.md", "--retain-latest", "2", "--execute",
     ]);
     assert!(real_prune.status.success());
     let rp: Value = serde_json::from_slice(&real_prune.stdout).unwrap();
@@ -2059,6 +2065,32 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
         "verify after prune failed: {}",
         String::from_utf8_lossy(&verify_pruned.stderr)
     );
+
+    // 1b. Export MUST refuse to overwrite the active SQLite database or its sidecar files!
+    for conflicting in [
+        sqlite_str.to_string(),
+        format!("{}-wal", sqlite_str),
+        format!("{}-shm", sqlite_str),
+        format!("{}-journal", sqlite_str),
+    ] {
+        let bad_exp = run_cli(&[
+            "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+            "--json", "export", "--output", &conflicting,
+        ]);
+        assert_eq!(
+            bad_exp.status.code(),
+            Some(2),
+            "export over '{}' must fail with exit 2",
+            conflicting
+        );
+        let err: Value = serde_json::from_slice(&bad_exp.stderr).unwrap();
+        assert_eq!(err["error"], "invalid_arguments");
+    }
+    // SQLite store must remain intact and pass verify after refused overwrites!
+    assert!(run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "verify", "--all",
+    ]).status.success());
 
     // 2. Export SQLite -> NDJSON file -> Import into FS backend -> verify --all
     let exp = run_cli(&[
@@ -2080,6 +2112,15 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
     assert_eq!(imp_json["target_scope_id"], "prod");
     assert_eq!(imp_json["manifests_inserted"], 3);
     assert_eq!(imp_json["manifests_skipped"], 0);
+
+    // Export into active FS store directory MUST also be refused with exit 2!
+    let nested_fs_out = fs_store.join("nested").join("bad.ndjson");
+    let bad_fs_exp = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "export", "--output", nested_fs_out.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_fs_exp.status.code(), Some(2));
+    assert!(!nested_fs_out.exists());
 
     // Re-importing same archive is idempotent
     let imp2 = run_cli(&[
@@ -2144,27 +2185,54 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
     let bad_err: Value = serde_json::from_slice(&bad_imp.stderr).unwrap();
     assert_eq!(bad_err["error"], "integrity_error");
 
-    // 5. Delete doc a.md on FS -> GC dry_run & real GC preserve shared chunk for b.md!
-    let rm_a = run_cli(&[
+    // 5. `rm` defaults to dry-run preview without --execute; passing --execute deletes doc a.md!
+    let rm_a_preview = run_cli(&[
         "--backend", "fs", "--store", fs_str, "--scope", "prod",
         "--json", "rm", "a.md",
     ]);
+    assert!(rm_a_preview.status.success());
+    let rm_a_prev_json: Value = serde_json::from_slice(&rm_a_preview.stdout).unwrap();
+    assert_eq!(rm_a_prev_json["dry_run"], true);
+    assert_eq!(rm_a_prev_json["deleted_versions"], 2);
+    // a.md still exists!
+    assert!(run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "get", "a.md",
+    ]).status.success());
+
+    let rm_a = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "rm", "a.md", "--execute",
+    ]);
     assert!(rm_a.status.success());
     let rm_a_json: Value = serde_json::from_slice(&rm_a.stdout).unwrap();
+    assert_eq!(rm_a_json["dry_run"], false);
     assert_eq!(rm_a_json["deleted_versions"], 2);
 
+    // `gc` defaults to dry-run AND default 5m min-age (protects freshly written orphans!).
+    let gc_default = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "gc",
+    ]);
+    assert!(gc_default.status.success());
+    let gc_def_json: Value = serde_json::from_slice(&gc_default.stdout).unwrap();
+    assert_eq!(gc_def_json["dry_run"], true);
+    assert_eq!(gc_def_json["reclaimed_chunks"], 0);
+
+    // `gc --min-age 0s` without --execute previews 2 reclaimable chunks with zero side effects.
     let gc_dry = run_cli(&[
         "--backend", "fs", "--store", fs_str, "--scope", "prod",
-        "--json", "gc", "--dry-run", "--min-age", "0s",
+        "--json", "gc", "--min-age", "0s",
     ]);
     assert!(gc_dry.status.success());
     let gc_dry_json: Value = serde_json::from_slice(&gc_dry.stdout).unwrap();
     assert_eq!(gc_dry_json["dry_run"], true);
     assert_eq!(gc_dry_json["reclaimed_chunks"], 2); // unique_a1 + unique_a2
 
+    // `gc --execute --min-age 0s` actually reclaims unique_a1 + unique_a2 while preserving shared!
     let gc_real = run_cli(&[
         "--backend", "fs", "--store", fs_str, "--scope", "prod",
-        "--json", "gc", "--min-age", "0s",
+        "--json", "gc", "--execute", "--min-age", "0s",
     ]);
     assert!(gc_real.status.success());
     let gc_real_json: Value = serde_json::from_slice(&gc_real.stdout).unwrap();
@@ -2180,21 +2248,38 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
     assert!(get_b.status.success());
     assert_eq!(String::from_utf8(get_b.stdout).unwrap(), doc_b_v1);
 
-    // 6. rm --entire-scope deletes all remaining documents & chunks in scope
-    let rm_scope = run_cli(&[
+    // 6. rm --entire-scope defaults to dry-run preview; --execute wipes remaining docs & chunks
+    let rm_scope_prev = run_cli(&[
         "--backend", "fs", "--store", fs_str, "--scope", "prod",
         "--json", "rm", "--entire-scope",
     ]);
+    assert!(rm_scope_prev.status.success());
+    let rm_scope_prev_json: Value = serde_json::from_slice(&rm_scope_prev.stdout).unwrap();
+    assert_eq!(rm_scope_prev_json["dry_run"], true);
+    assert_eq!(rm_scope_prev_json["deleted_documents"], 1);
+    assert!(run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "get", "b.md",
+    ]).status.success());
+
+    let rm_scope = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "rm", "--entire-scope", "--execute",
+    ]);
     assert!(rm_scope.status.success());
     let rm_scope_json: Value = serde_json::from_slice(&rm_scope.stdout).unwrap();
+    assert_eq!(rm_scope_json["dry_run"], false);
     assert_eq!(rm_scope_json["deleted_documents"], 1);
     assert_eq!(rm_scope_json["deleted_chunks"], 2);
 
-    // 7. Invalid CLI usage (rm without args, prune without policy, invalid --min-age) -> exit code 2
+    // 7. Invalid CLI usage (rm without args, prune without policy, invalid --min-age, --dry-run + --execute) -> exit code 2
     for bad_args in [
         vec!["rm"],
         vec!["prune"],
         vec!["gc", "--min-age", "not-a-duration"],
+        vec!["gc", "--dry-run", "--execute"],
+        vec!["prune", "--retain-latest", "1", "--dry-run", "--execute"],
+        vec!["rm", "a.md", "--dry-run", "--execute"],
     ] {
         let mut full = vec!["--backend", "fs", "--store", fs_str, "--scope", "prod", "--json"];
         full.extend(bad_args);

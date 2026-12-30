@@ -356,25 +356,47 @@ pub fn render_stats(stats: &ScopeStats, painter: &Painter) -> String {
 }
 
 pub fn render_delete_document(report: &DeleteDocumentReport, painter: &Painter) -> String {
-    format!(
-        "{} {}/{} ({} version(s) removed; run `textcas gc` to reclaim unreferenced chunks)\n",
-        painter.yellow("deleted"),
-        report.scope_id,
-        painter.bold(&report.doc_id),
-        report.deleted_versions,
-    )
+    if report.dry_run {
+        format!(
+            "{} {}/{} ({} version(s) would be removed; pass --execute to apply)\n",
+            painter.cyan("delete (dry-run)"),
+            report.scope_id,
+            painter.bold(&report.doc_id),
+            report.deleted_versions,
+        )
+    } else {
+        format!(
+            "{} {}/{} ({} version(s) removed; run `textcas gc --execute` to reclaim unreferenced chunks)\n",
+            painter.yellow("deleted"),
+            report.scope_id,
+            painter.bold(&report.doc_id),
+            report.deleted_versions,
+        )
+    }
 }
 
 pub fn render_delete_scope(report: &DeleteScopeReport, painter: &Painter) -> String {
-    format!(
-        "{} scope {} ({} documents, {} versions, {} chunks, {})\n",
-        painter.yellow("deleted"),
-        painter.bold(&report.scope_id),
-        report.deleted_documents,
-        report.deleted_versions,
-        report.deleted_chunks,
-        format_bytes(report.deleted_chunk_bytes),
-    )
+    if report.dry_run {
+        format!(
+            "{} scope {} ({} documents, {} versions, {} chunks, {} would be removed; pass --execute to apply)\n",
+            painter.cyan("delete (dry-run)"),
+            painter.bold(&report.scope_id),
+            report.deleted_documents,
+            report.deleted_versions,
+            report.deleted_chunks,
+            format_bytes(report.deleted_chunk_bytes),
+        )
+    } else {
+        format!(
+            "{} scope {} ({} documents, {} versions, {} chunks, {})\n",
+            painter.yellow("deleted"),
+            painter.bold(&report.scope_id),
+            report.deleted_documents,
+            report.deleted_versions,
+            report.deleted_chunks,
+            format_bytes(report.deleted_chunk_bytes),
+        )
+    }
 }
 
 pub fn render_prune(report: &PruneReport, painter: &Painter) -> String {
@@ -387,14 +409,20 @@ pub fn render_prune(report: &PruneReport, painter: &Painter) -> String {
         Some(doc) => format!("{}/{}", report.scope_id, doc),
         None => format!("scope '{}'", report.scope_id),
     };
+    let suffix = if report.dry_run {
+        "; pass --execute to apply"
+    } else {
+        ""
+    };
     format!(
-        "{} {} (scanned_docs={}, pruned_docs={}, pruned_versions={}, retained_versions={})\n",
+        "{} {} (scanned_docs={}, pruned_docs={}, pruned_versions={}, retained_versions={}{})\n",
         verb,
         painter.bold(&target),
         report.scanned_documents,
         report.pruned_documents,
         report.pruned_versions,
         report.retained_versions,
+        suffix,
     )
 }
 
@@ -404,14 +432,20 @@ pub fn render_gc(scope: &str, report: &GcReport, painter: &Painter) -> String {
     } else {
         painter.green("gc")
     };
+    let suffix = if report.dry_run {
+        "; pass --execute to reclaim"
+    } else {
+        ""
+    };
     format!(
-        "{} scope {} (scanned_manifests={}, reachable_chunks={}, reclaimed_chunks={}, reclaimed_bytes={})\n",
+        "{} scope {} (scanned_manifests={}, reachable_chunks={}, reclaimed_chunks={}, reclaimed_bytes={}{})\n",
         verb,
         painter.bold(scope),
         report.scanned_manifests,
         report.reachable_chunks,
         report.reclaimed_chunks,
         format_bytes(report.reclaimed_bytes),
+        suffix,
     )
 }
 

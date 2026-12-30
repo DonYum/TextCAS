@@ -26,10 +26,11 @@ pub use archive::{
 pub use error::StoreError;
 pub use service::{GetResult, SaveOptions, SaveResult, TextCas};
 pub use traits::{
-    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkMaintenance, ChunkStore,
-    ChunkStoreStats, DeleteDocumentReport, DeleteScopeReport, DocumentSummary, GcOptions, GcReport,
-    ImportManifestOutcome, MaintenanceStore, ManifestDraft, ManifestMaintenance, ManifestStore,
-    PrunePolicy, PruneReport, ScopeStats, StoredChunkMeta,
+    normalize_chunks_for_write, AppendResult, AtomicGc, ChunkKey, ChunkMaintenance, ChunkStore,
+    ChunkStoreStats, DeleteDocumentReport, DeleteOptions, DeleteScopeReport, DocumentSummary,
+    GcOptions, GcReport, ImportManifestOutcome, MaintenanceStore, ManifestDraft,
+    ManifestMaintenance, ManifestStore, PrunePolicy, PruneReport, ScopeStats, StoredChunkMeta,
+    DEFAULT_GC_MIN_AGE,
 };
 
 #[cfg(feature = "fs")]

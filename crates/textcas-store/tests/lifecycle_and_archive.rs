@@ -1,13 +1,16 @@
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::TempDir;
 use textcas_core::{
-    hash_bytes, ChunkHash, ChunkPayload, HashAlg, Manifest, ManifestEntry, SCHEMA_VERSION,
+    hash_bytes, ChunkConfig, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest, ManifestEntry,
+    SCHEMA_VERSION,
 };
 use textcas_store::{
-    ChunkMaintenance, ChunkStore, ExportOptions, FsStore, GcOptions, ImportOptions, InMemoryStore,
-    ManifestMaintenance, ManifestStore, PrunePolicy, SaveOptions, SqliteStore, StoreError, TextCas,
+    ChunkMaintenance, ChunkStore, DeleteOptions, ExportOptions, FsStore, GcOptions, ImportOptions,
+    InMemoryStore, ManifestMaintenance, ManifestStore, PrunePolicy, SaveOptions, SqliteStore,
+    StoreError, TextCas, DEFAULT_GC_MIN_AGE,
 };
 
 fn long_block(tag: &str) -> String {
@@ -319,11 +322,11 @@ where
         "concurrent in-flight chunk within min_age must not be reclaimed"
     );
 
-    // 8. Future `ManifestEntry::Tree` nodes and their child chunks are marked reachable by GC.
+    // 8. Canonical `ManifestEntry::Tree` nodes and their child chunks are marked reachable by GC.
     let leaf_bytes = long_block("tree-leaf").into_bytes();
     let leaf_hash = hash_bytes(HashAlg::Sha256, &leaf_bytes);
     let tree_json = format!(
-        r#"{{"entries":[{{"type":"chunk","hash":"{}","size":{}}}]}}"#,
+        r#"{{"depth":1,"entries":[{{"type":"chunk","hash":"{}","size":{}}}]}}"#,
         leaf_hash,
         leaf_bytes.len()
     );
@@ -849,4 +852,258 @@ async fn fastcdc_tree_documents_survive_gc_and_cross_backend_ndjson_migration() 
             .text,
         big_live
     );
+}
+
+#[tokio::test]
+async fn safe_rust_defaults_are_dry_run_and_grace_period() {
+    let gc_def = GcOptions::default();
+    assert!(gc_def.dry_run);
+    assert_eq!(gc_def.min_age, DEFAULT_GC_MIN_AGE);
+    assert!(gc_def.min_age >= Duration::from_secs(60));
+
+    let prune_def = PrunePolicy::default();
+    assert!(prune_def.dry_run);
+
+    let del_def = DeleteOptions::default();
+    assert!(del_def.dry_run);
+
+    let mem = InMemoryStore::new();
+    let cas = TextCas::new(mem.clone(), mem.clone());
+    let scope = "defaults-scope";
+    cas.save_version(scope, "doc", &long_block("safe-default"), SaveOptions::default())
+        .await
+        .unwrap();
+
+    // Default delete_document_with_options & delete_scope_with_options preview without deleting.
+    let del_doc_preview = cas
+        .delete_document_with_options(scope, "doc", DeleteOptions::default())
+        .await
+        .unwrap();
+    assert!(del_doc_preview.dry_run);
+    assert_eq!(del_doc_preview.deleted_versions, 1);
+    assert_eq!(cas.list_documents(scope).await.unwrap().len(), 1);
+
+    let del_scope_preview = cas
+        .delete_scope_with_options(scope, DeleteOptions::default())
+        .await
+        .unwrap();
+    assert!(del_scope_preview.dry_run);
+    assert_eq!(del_scope_preview.deleted_documents, 1);
+    assert_eq!(cas.list_documents(scope).await.unwrap().len(), 1);
+    cas.verify_scope(scope).await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_or_corrupt_tree_root_aborts_gc_with_zero_deletions() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("tree-fail-closed.db");
+    let store = SqliteStore::open(&db_path).unwrap();
+    let cfg = ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        ..Default::default()
+    };
+    let cas = TextCas::new(store.clone(), store.clone()).with_chunk_config(cfg);
+
+    use std::fmt::Write as _;
+    let mut big_text = String::new();
+    for i in 0..120 {
+        let _ = writeln!(big_text, "tree-guard-{:04}-{}", i, "树根防误删回归测试。".repeat(4));
+    }
+
+    let saved = cas
+        .save_version("tree-safe", "big.md", &big_text, SaveOptions::default())
+        .await
+        .unwrap();
+    let root_hash = saved
+        .manifest
+        .entries
+        .iter()
+        .find_map(|e| match e {
+            ManifestEntry::Tree { hash, .. } => Some(hash.clone()),
+            _ => None,
+        })
+        .expect("expected tree root");
+
+    // Also add an unrelated orphan chunk to prove GC deletes ZERO chunks when tree marking fails.
+    let orphan_bytes = long_block("unrelated-orphan").into_bytes();
+    let orphan_hash = hash_bytes(HashAlg::Sha256, &orphan_bytes);
+    store
+        .put_chunks(
+            "tree-safe",
+            &[ChunkPayload {
+                hash: orphan_hash.clone(),
+                bytes: orphan_bytes,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let stats_before = store.chunk_stats("tree-safe").await.unwrap();
+    assert!(stats_before.unique_chunks > 5);
+
+    // Temporarily remove the tree root directly from SQLite.
+    let saved_root_row: (i64, Vec<u8>, String) = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let row: (i64, Vec<u8>, String) = conn
+            .query_row(
+                "SELECT size, data, created_at FROM chunks WHERE scope_id = 'tree-safe' AND hash = ?1",
+                [root_hash.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "DELETE FROM chunks WHERE scope_id = 'tree-safe' AND hash = ?1",
+            [root_hash.as_str()],
+        )
+        .unwrap();
+        row
+    };
+
+    // GC MUST fail with MissingChunk and delete ZERO child/orphan chunks!
+    let err = cas
+        .gc(
+            "tree-safe",
+            GcOptions {
+                dry_run: false,
+                min_age: Duration::ZERO,
+            },
+        )
+        .await
+        .expect_err("GC must fail when tree root is missing");
+    assert!(
+        matches!(err, StoreError::Core(CoreError::MissingChunk { .. })),
+        "expected MissingChunk, got {:?}",
+        err
+    );
+    let stats_after_missing = store.chunk_stats("tree-safe").await.unwrap();
+    assert_eq!(
+        stats_after_missing.unique_chunks,
+        stats_before.unique_chunks - 1,
+        "GC must not delete any child chunks when tree root is missing"
+    );
+
+    // Also test corrupted tree root payload -> GC fails with integrity/core error and deletes ZERO chunks!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO chunks (scope_id, hash, size, data, created_at) VALUES ('tree-safe', ?1, 7, ?2, ?3)",
+            rusqlite::params![root_hash.as_str(), b"corrupt".as_slice(), &saved_root_row.2],
+        )
+        .unwrap();
+    }
+    assert!(
+        cas.gc(
+            "tree-safe",
+            GcOptions {
+                dry_run: false,
+                min_age: Duration::ZERO,
+            },
+        )
+        .await
+        .is_err()
+    );
+    let stats_after_corrupt = store.chunk_stats("tree-safe").await.unwrap();
+    assert_eq!(stats_after_corrupt.unique_chunks, stats_before.unique_chunks);
+
+    // Restore original tree root -> document reconstructs and verifies 100%!
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE chunks SET size = ?1, data = ?2 WHERE scope_id = 'tree-safe' AND hash = ?3",
+            rusqlite::params![saved_root_row.0, &saved_root_row.1, root_hash.as_str()],
+        )
+        .unwrap();
+    }
+    cas.verify_scope("tree-safe").await.unwrap();
+    assert_eq!(
+        cas.get_latest("tree-safe", "big.md").await.unwrap().text,
+        big_text
+    );
+}
+
+#[tokio::test]
+async fn concurrent_old_orphan_reuse_vs_zero_min_age_gc_never_loses_chunks() {
+    let dir = TempDir::new().unwrap();
+    let sqlite_path = dir.path().join("race-reuse.db");
+    let fs_root = dir.path().join("race-reuse-fs");
+
+    // Exercise SQLite (two independent connections) and FS (two independent handles) plus Memory.
+    let s1 = SqliteStore::open(&sqlite_path).unwrap();
+    let s2 = SqliteStore::open(&sqlite_path).unwrap();
+    exercise_orphan_reuse_race(TextCas::new(s1.clone(), s1), TextCas::new(s2.clone(), s2)).await;
+
+    let f1 = FsStore::open(&fs_root).unwrap();
+    let f2 = FsStore::open(&fs_root).unwrap();
+    exercise_orphan_reuse_race(TextCas::new(f1.clone(), f1), TextCas::new(f2.clone(), f2)).await;
+
+    let m = InMemoryStore::new();
+    exercise_orphan_reuse_race(TextCas::new(m.clone(), m.clone()), TextCas::new(m.clone(), m)).await;
+}
+
+async fn exercise_orphan_reuse_race<M, C>(cas_gc: TextCas<M, C>, cas_writer: TextCas<M, C>)
+where
+    M: ManifestStore + ManifestMaintenance + Clone + 'static,
+    C: ChunkStore + ChunkMaintenance + Clone + 'static,
+{
+    let scope = "race-reuse-scope";
+    for round in 0..8usize {
+        let reused_body = format!(
+            "# Reused {}\n\n{}\n",
+            round,
+            long_block(&format!("orphan-reuse-{}", round))
+        );
+        // Create and delete a doc so its chunk becomes an unreferenced orphan.
+        cas_writer
+            .save_version(scope, &format!("seed-{}", round), &reused_body, SaveOptions::default())
+            .await
+            .unwrap();
+        cas_writer
+            .delete_document(scope, &format!("seed-{}", round))
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let gc_handle = {
+            let c = cas_gc.clone();
+            tokio::spawn(async move {
+                b1.wait().await;
+                c.gc(
+                    scope,
+                    GcOptions {
+                        dry_run: false,
+                        min_age: Duration::ZERO,
+                    },
+                )
+                .await
+                .unwrap()
+            })
+        };
+        let writer_handle = {
+            let c = cas_writer.clone();
+            let doc = format!("reused-{}", round);
+            let body = reused_body.clone();
+            tokio::spawn(async move {
+                b2.wait().await;
+                c.save_version(scope, &doc, &body, SaveOptions::default())
+                    .await
+                    .unwrap()
+            })
+        };
+
+        let _ = gc_handle.await.unwrap();
+        let _ = writer_handle.await.unwrap();
+
+        // The newly committed doc reusing the old orphan MUST ALWAYS pass verify!
+        cas_writer.verify_scope(scope).await.unwrap();
+        assert_eq!(
+            cas_writer
+                .get_latest(scope, &format!("reused-{}", round))
+                .await
+                .unwrap()
+                .text,
+            reused_body
+        );
+    }
 }

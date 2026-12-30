@@ -3,8 +3,9 @@ mod config;
 mod error;
 mod render;
 
+use std::ffi::OsString;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde::Serialize;
 use textcas_core::{DiffOptions, DEFAULT_INLINE_THRESHOLD};
 use textcas_store::{
-    ChunkMaintenance, ChunkStore, ExportOptions, FsStore, GcOptions, ImportOptions,
+    ChunkMaintenance, ChunkStore, DeleteOptions, ExportOptions, FsStore, GcOptions, ImportOptions,
     ManifestMaintenance, ManifestStore, PrunePolicy, SaveOptions, SqliteStore, StoreError, TextCas,
 };
 
@@ -47,10 +48,13 @@ EXAMPLES:
   textcas verify
   textcas stats --json
 
-  # Lifecycle, GC & portable backup / cross-backend migration
+  # Lifecycle, GC (safe dry-run by default; pass --execute to apply) & portable migration
   textcas rm old-doc.md
-  textcas prune --retain-latest 10 --dry-run
-  textcas gc --min-age 5m --dry-run
+  textcas rm old-doc.md --execute
+  textcas prune --retain-latest 10
+  textcas prune --retain-latest 10 --execute
+  textcas gc
+  textcas gc --execute --min-age 5m
   textcas export --scope team --output backup.ndjson
   textcas --backend fs --store ./target import --input backup.ndjson
 
@@ -289,14 +293,19 @@ EXAMPLES:
         version: Option<u64>,
     },
 
-    /// Delete a document's version history (or an entire scope with --entire-scope)
+    /// Delete a document's version history (or an entire scope with --entire-scope).
+    /// Defaults to dry-run preview; pass --execute to actually delete.
     #[command(
         alias = "delete",
         after_help = "\
 EXAMPLES:
+  # Preview deletion (safe default, zero side effects)
   textcas rm charter.md
   textcas rm --entire-scope --scope staging
-  textcas delete charter.md --json"
+
+  # Execute deletion explicitly
+  textcas rm charter.md --execute
+  textcas rm --entire-scope --scope staging --execute --json"
     )]
     Rm {
         /// Document identifier to delete within the active scope
@@ -305,13 +314,24 @@ EXAMPLES:
         /// Delete EVERY document and chunk inside the active scope
         #[arg(long = "entire-scope", alias = "scope-all", conflicts_with = "doc_id")]
         entire_scope: bool,
+        /// Preview what would be deleted without mutating storage (default)
+        #[arg(long, conflicts_with = "execute", default_value_t = false)]
+        dry_run: bool,
+        /// Confirm and execute the deletion (without this flag, rm runs in dry-run preview mode)
+        #[arg(long, aliases = ["apply", "yes"], conflicts_with = "dry_run", default_value_t = false)]
+        execute: bool,
     },
 
-    /// Prune old versions according to retention rules (always retains the latest version)
+    /// Prune old versions according to retention rules (always retains the latest version).
+    /// Defaults to dry-run preview; pass --execute to actually delete.
     #[command(after_help = "\
 EXAMPLES:
+  # Preview what would be pruned (safe default)
   textcas prune charter.md --retain-latest 5
-  textcas prune --retain-latest 10 --retain-after 2026-01-01T00:00:00Z --dry-run")]
+  textcas prune --retain-latest 10 --retain-after 2026-01-01T00:00:00Z
+
+  # Apply pruning explicitly
+  textcas prune charter.md --retain-latest 5 --execute")]
     Prune {
         /// Document identifier (omit to prune every document in the active scope)
         doc_id: Option<String>,
@@ -321,23 +341,34 @@ EXAMPLES:
         /// Keep versions created at or after this RFC 3339 timestamp (union with --retain-latest)
         #[arg(long = "retain-after", alias = "after")]
         retain_after: Option<String>,
-        /// Report what would be pruned without deleting anything
-        #[arg(long, default_value_t = false)]
+        /// Report what would be pruned without deleting anything (default)
+        #[arg(long, conflicts_with = "execute", default_value_t = false)]
         dry_run: bool,
+        /// Confirm and execute pruning (without this flag, prune runs in dry-run preview mode)
+        #[arg(long, aliases = ["apply", "yes"], conflicts_with = "dry_run", default_value_t = false)]
+        execute: bool,
     },
 
-    /// Run scope-isolated Mark-and-Sweep GC to reclaim unreferenced orphan chunks
+    /// Run scope-isolated Mark-and-Sweep GC to reclaim unreferenced orphan chunks.
+    /// Defaults to dry-run preview with a 5m grace period; pass --execute to reclaim.
     #[command(after_help = "\
 EXAMPLES:
-  textcas gc --dry-run
-  textcas gc --min-age 5m --json
-  textcas gc --min-age 0s")]
+  # Safe preview with default 5m grace period (zero side effects)
+  textcas gc
+  textcas gc --min-age 0s --json
+
+  # Execute GC explicitly
+  textcas gc --execute --min-age 5m
+  textcas gc --execute --min-age 0s")]
     Gc {
-        /// Report reclaimable chunks without deleting anything
-        #[arg(long, default_value_t = false)]
+        /// Report reclaimable chunks without deleting anything (default)
+        #[arg(long, conflicts_with = "execute", default_value_t = false)]
         dry_run: bool,
+        /// Confirm and execute GC (without this flag, gc runs in dry-run preview mode)
+        #[arg(long, aliases = ["apply", "yes"], conflicts_with = "dry_run", default_value_t = false)]
+        execute: bool,
         /// Grace period protecting newly written chunks (e.g. 0s, 500ms, 30s, 5m, 1h, 7d)
-        #[arg(long = "min-age", default_value = "0s")]
+        #[arg(long = "min-age", default_value = "5m")]
         min_age: String,
     },
 
@@ -944,16 +975,21 @@ where
         Command::Rm {
             doc_id,
             entire_scope,
+            dry_run: _,
+            execute,
         } => {
+            let opts = DeleteOptions { dry_run: !*execute };
             if *entire_scope {
-                let report = cas.delete_scope(&cfg.scope).await?;
+                let report = cas.delete_scope_with_options(&cfg.scope, opts).await?;
                 if cli.json {
                     print_json(&report)?;
                 } else {
                     print!("{}", render_delete_scope(&report, &painter));
                 }
             } else if let Some(doc) = doc_id {
-                let report = cas.delete_document(&cfg.scope, doc).await?;
+                let report = cas
+                    .delete_document_with_options(&cfg.scope, doc, opts)
+                    .await?;
                 if cli.json {
                     print_json(&report)?;
                 } else {
@@ -970,12 +1006,13 @@ where
             doc_id,
             retain_latest,
             retain_after,
-            dry_run,
+            dry_run: _,
+            execute,
         } => {
             let policy = PrunePolicy {
                 retain_latest_n: *retain_latest,
                 retain_after: retain_after.clone(),
-                dry_run: *dry_run,
+                dry_run: !*execute,
             };
             let report = match doc_id.as_deref() {
                 Some(doc) => cas.prune_document(&cfg.scope, doc, &policy).await?,
@@ -987,13 +1024,17 @@ where
                 print!("{}", render_prune(&report, &painter));
             }
         }
-        Command::Gc { dry_run, min_age } => {
+        Command::Gc {
+            dry_run: _,
+            execute,
+            min_age,
+        } => {
             let min_age_dur = parse_duration(min_age)?;
             let report = cas
                 .gc(
                     &cfg.scope,
                     GcOptions {
-                        dry_run: *dry_run,
+                        dry_run: !*execute,
                         min_age: min_age_dur,
                     },
                 )
@@ -1016,6 +1057,7 @@ where
                 let _report = cas.export_ndjson(&cfg.scope, opts, &mut writer).await?;
             } else {
                 let path = output.as_ref().unwrap();
+                validate_export_output_path(cfg, path)?;
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         std::fs::create_dir_all(parent).map_err(|e| {
@@ -1104,6 +1146,93 @@ where
     }
 
     Ok(())
+}
+
+fn normalize_fs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(&clean) {
+        return canon;
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = clean.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    clean
+}
+
+fn append_os_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut raw = base.as_os_str().to_os_string();
+    raw.push(suffix);
+    PathBuf::from(raw)
+}
+
+fn validate_export_output_path(cfg: &ResolvedConfig, output: &Path) -> Result<(), CliError> {
+    if output.is_dir() {
+        return Err(CliError::InvalidArguments(format!(
+            "export --output path '{}' is a directory; specify a file path",
+            output.display()
+        )));
+    }
+    match cfg.backend {
+        BackendKind::Postgres => Ok(()),
+        BackendKind::Sqlite => {
+            let store_path = normalize_fs_path(Path::new(&cfg.store));
+            let out_path = normalize_fs_path(output);
+            let conflicts = out_path == store_path
+                || out_path == append_os_suffix(&store_path, "-wal")
+                || out_path == append_os_suffix(&store_path, "-shm")
+                || out_path == append_os_suffix(&store_path, "-journal");
+            if conflicts {
+                return Err(CliError::InvalidArguments(format!(
+                    "refusing to export over active SQLite store path '{}' (choose a different --output path)",
+                    output.display()
+                )));
+            }
+            Ok(())
+        }
+        BackendKind::Fs => {
+            let store_path = normalize_fs_path(Path::new(&cfg.store));
+            let out_path = normalize_fs_path(output);
+            if out_path == store_path
+                || out_path.starts_with(&store_path)
+                || store_path.starts_with(&out_path)
+            {
+                return Err(CliError::InvalidArguments(format!(
+                    "refusing to export into active filesystem store path '{}' (choose an --output path outside '{}')",
+                    output.display(),
+                    cfg.store
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 fn parse_duration(raw: &str) -> Result<Duration, CliError> {
