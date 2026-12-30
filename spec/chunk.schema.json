@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://textcas.dev/spec/v0.1/chunk.schema.json",
+  "title": "TextCAS Scoped Chunk Record (Schema 1)",
+  "description": "Logical representation of an immutable content-addressed UTF-8 chunk scoped to a tenant/workspace.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scope_id",
+    "hash_alg",
+    "hash",
+    "size",
+    "text"
+  ],
+  "properties": {
+    "scope_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Tenant or workspace isolation scope identifier. Chunks are strictly addressed by (scope_id, hash)."
+    },
+    "hash_alg": {
+      "type": "string",
+      "enum": ["sha256"],
+      "description": "Hash algorithm used to derive hash from raw UTF-8 bytes of text."
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex cryptographic digest of the raw UTF-8 bytes of text."
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Exact UTF-8 byte length of text."
+    },
+    "text": {
+      "type": "string",
+      "description": "Immutable UTF-8 text payload of the chunk."
+    }
+  }
+}

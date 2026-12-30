@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://textcas.dev/spec/v0.1/manifest.schema.json",
+  "title": "TextCAS Version Manifest (Schema 1)",
+  "description": "Structured version manifest containing inline text segments, content-addressed chunk references, and reserved recursive tree entries.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "hash_alg",
+    "scope_id",
+    "doc_id",
+    "version",
+    "created_at",
+    "total_bytes",
+    "content_hash",
+    "entries"
+  ],
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "description": "Manifest format version."
+    },
+    "hash_alg": {
+      "type": "string",
+      "enum": ["sha256"],
+      "description": "Hash algorithm used for chunk references and content_hash."
+    },
+    "scope_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Tenant or workspace isolation scope identifier."
+    },
+    "doc_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Document or object identifier unique within scope_id."
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonically increasing positive version number."
+    },
+    "parent_version": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "Optional parent version number (null for v1, version-1 for linear saves; reserved for future proposal/draft branching)."
+    },
+    "restored_from": {
+      "type": ["integer", "null"],
+      "minimum": 1,
+      "description": "Optional source version number when created via restore."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when this version was recorded."
+    },
+    "author": {
+      "type": ["string", "null"],
+      "description": "Optional author identifier."
+    },
+    "message": {
+      "type": ["string", "null"],
+      "description": "Optional change reason or commit message."
+    },
+    "total_bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Exact UTF-8 byte length of the reconstructed full text."
+    },
+    "content_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex hash of the reconstructed full UTF-8 text."
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/manifestEntry"
+      },
+      "description": "Ordered sequence of inline segments and content-addressed references."
+    }
+  },
+  "$defs": {
+    "manifestEntry": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "text"],
+          "properties": {
+            "type": {
+              "const": "inline"
+            },
+            "text": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "hash", "size"],
+          "properties": {
+            "type": {
+              "const": "chunk"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "hash", "size"],
+          "description": "Reserved for recursive sub-manifest chunk trees in post-v0.1 releases.",
+          "properties": {
+            "type": {
+              "const": "tree"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "depth": {
+              "type": ["integer", "null"],
+              "minimum": 1
+            }
+          }
+        }
+      ]
+    }
+  }
+}

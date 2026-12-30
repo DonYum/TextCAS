@@ -1,0 +1,197 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use textcas_core::{
+    hash_bytes, validate_identifier, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
+    VersionSummary, SCHEMA_VERSION,
+};
+
+use crate::error::StoreError;
+use crate::traits::{ChunkKey, ChunkStore, ManifestDraft, ManifestStore};
+
+#[derive(Debug, Default)]
+struct Inner {
+    chunks: HashMap<ChunkKey, Vec<u8>>,
+    manifests: HashMap<(String, String), Vec<Manifest>>,
+}
+
+/// Thread-safe, tenant-scoped in-memory implementation of both [`ManifestStore`] and [`ChunkStore`].
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryStore {
+    inner: Arc<RwLock<Inner>>,
+}
+
+impl InMemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl ChunkStore for InMemoryStore {
+    async fn put_chunks(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+    ) -> Result<usize, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        for chunk in chunks {
+            let actual = hash_bytes(HashAlg::Sha256, &chunk.bytes);
+            if actual != chunk.hash {
+                return Err(CoreError::HashMismatch {
+                    expected: chunk.hash.clone(),
+                    actual,
+                }
+                .into());
+            }
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let mut inserted = 0usize;
+        for chunk in chunks {
+            let key = ChunkKey::new(scope_id, chunk.hash.clone());
+            if let std::collections::hash_map::Entry::Vacant(e) = guard.chunks.entry(key) {
+                e.insert(chunk.bytes.clone());
+                inserted += 1;
+            }
+        }
+        Ok(inserted)
+    }
+
+    async fn get_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+    ) -> Result<HashMap<ChunkHash, Vec<u8>>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let mut out = HashMap::with_capacity(hashes.len());
+        for hash in hashes {
+            let key = ChunkKey::new(scope_id, hash.clone());
+            if let Some(bytes) = guard.chunks.get(&key) {
+                out.insert(hash.clone(), bytes.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        Ok(guard
+            .chunks
+            .contains_key(&ChunkKey::new(scope_id, hash.clone())))
+    }
+}
+
+#[async_trait]
+impl ManifestStore for InMemoryStore {
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError> {
+        validate_identifier("scope_id", &draft.scope_id)?;
+        validate_identifier("doc_id", &draft.doc_id)?;
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+
+        let list = guard
+            .manifests
+            .entry((draft.scope_id.clone(), draft.doc_id.clone()))
+            .or_default();
+
+        let latest = list.last().map(|m| m.version).unwrap_or(0);
+        let version = latest + 1;
+        let parent_version = if latest == 0 { None } else { Some(latest) };
+
+        let manifest = Manifest {
+            schema: SCHEMA_VERSION,
+            hash_alg: draft.hash_alg,
+            scope_id: draft.scope_id,
+            doc_id: draft.doc_id,
+            version,
+            parent_version,
+            restored_from: draft.restored_from,
+            created_at: draft.created_at,
+            author: draft.author,
+            message: draft.message,
+            total_bytes: draft.total_bytes,
+            content_hash: draft.content_hash,
+            entries: draft.entries,
+        };
+        manifest.validate_structure()?;
+        list.push(manifest.clone());
+        Ok(manifest)
+    }
+
+    async fn get_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<Option<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        if version == 0 {
+            return Ok(None);
+        }
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let found = guard
+            .manifests
+            .get(&(scope_id.to_string(), doc_id.to_string()))
+            .and_then(|list| list.iter().find(|m| m.version == version))
+            .cloned();
+        Ok(found)
+    }
+
+    async fn get_latest_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let found = guard
+            .manifests
+            .get(&(scope_id.to_string(), doc_id.to_string()))
+            .and_then(|list| list.last())
+            .cloned();
+        Ok(found)
+    }
+
+    async fn list_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<VersionSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let summaries = guard
+            .manifests
+            .get(&(scope_id.to_string(), doc_id.to_string()))
+            .map(|list| list.iter().map(Manifest::summary).collect())
+            .unwrap_or_default();
+        Ok(summaries)
+    }
+}

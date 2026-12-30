@@ -1,0 +1,40 @@
+use thiserror::Error;
+
+use textcas_core::CoreError;
+
+/// Errors returned by `textcas-store` backends and the high-level [`crate::TextCas`] service.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    #[error("document not found: scope='{scope_id}', doc='{doc_id}'")]
+    DocumentNotFound { scope_id: String, doc_id: String },
+
+    #[error("version not found: scope='{scope_id}', doc='{doc_id}', version={version}")]
+    VersionNotFound {
+        scope_id: String,
+        doc_id: String,
+        version: u64,
+    },
+
+    #[error("version conflict: scope='{scope_id}', doc='{doc_id}', version={version} already exists")]
+    VersionConflict {
+        scope_id: String,
+        doc_id: String,
+        version: u64,
+    },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[cfg(feature = "sqlite")]
+    #[error("sqlite error: {0}")]
+    Sqlite(String),
+
+    #[error("internal store error: {0}")]
+    Internal(String),
+}
