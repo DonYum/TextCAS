@@ -12,6 +12,8 @@ Thumbs.db
 # Build & test artifacts
 bin/
 dist/
+node_modules/
+crates/textcas-wasm/pkg/
 coverage.out
 *.test
 *.db

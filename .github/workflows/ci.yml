@@ -75,9 +75,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: adapters/go/go.sum
       - name: Install PostgreSQL client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
-      - name: Apply schema and run Postgres tests
+      - name: Apply schema and run Postgres tests (Rust, Python & Go interop)
         env:
           TEXTCAS_TEST_PG: postgres://postgres:password@127.0.0.1:5432/textcas_test
           TEXTCAS_TEST_ADMIN: postgres://postgres:password@127.0.0.1:5432/textcas_test
@@ -88,3 +92,54 @@ jobs:
           cargo test -p textcas-cli --features postgres --test cli_e2e postgres_cli_workflow -- --ignored
           cargo build -p textcas-cli --features postgres --locked
           python3 scripts/interop.py ./target/debug/textcas
+          TEXTCAS_CLI_BIN="$(pwd)/target/debug/textcas" bash -c 'cd adapters/go && go test -race -v ./...'
+
+  wasm:
+    name: WASM / TypeScript (textcas-wasm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: crates/textcas-wasm/package-lock.json
+      - name: Cache wasm-bindgen-cli
+        id: cache-wbg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: ${{ runner.os }}-wasm-bindgen-0.2.92
+      - name: Install wasm-bindgen-cli 0.2.92
+        if: steps.cache-wbg.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-bindgen-cli --version 0.2.92
+      - name: Build WASM, run Vitest golden vectors, and check bundle
+        working-directory: crates/textcas-wasm
+        run: |
+          npm ci
+          npm run verify
+
+  go:
+    name: Go Adapter (Pure Core & Race Check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: adapters/go/go.sum
+      - name: Verify pure-stdlib core has zero third-party imports
+        working-directory: adapters/go
+        run: |
+          deps=$(go list -f '{{join .Deps "\n"}}' . ./pgstore ./sqlstore | grep '\.' | grep -v '^github.com/DonYum/TextCAS/adapters/go' || true)
+          if [ -n "$deps" ]; then
+            echo "Unexpected third-party dependencies in pure packages: $deps"
+            exit 1
+          fi
+      - name: Run Go tests with race detector
+        working-directory: adapters/go
+        run: go test -race -v ./...
