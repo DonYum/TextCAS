@@ -6,11 +6,18 @@ Thumbs.db
 .idea/
 .vscode/
 
+# Rust build artifacts
+/target/
+
 # Build & test artifacts
 bin/
 dist/
 coverage.out
 *.test
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
+.textcas/
+.textcas.db

@@ -1,0 +1,269 @@
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use textcas_core::{
+    chunk_text, execute_diff, plan_diff, reconstruct_text, required_chunk_hashes,
+    validate_identifier, verify_manifest_integrity, ChunkConfig, DiffResult, Manifest,
+    VerifyReport, VersionSummary,
+};
+
+use crate::error::StoreError;
+use crate::time::utc_now_rfc3339;
+use crate::traits::{ChunkStore, ManifestDraft, ManifestStore};
+
+/// Optional audit metadata supplied when saving or restoring a version.
+#[derive(Debug, Clone, Default)]
+pub struct SaveOptions {
+    pub author: Option<String>,
+    pub message: Option<String>,
+    /// Override creation timestamp (RFC 3339 UTC). Defaults to current UTC wall clock.
+    pub created_at: Option<String>,
+}
+
+/// Result of [`TextCas::save_version`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveResult {
+    pub manifest: Manifest,
+    pub chunks_written: usize,
+    pub chunks_reused: usize,
+}
+
+/// Result of [`TextCas::get_version`] / [`TextCas::get_latest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetResult {
+    pub manifest: Manifest,
+    pub text: String,
+}
+
+/// High-level storage-agnostic TextCAS service combining `textcas-core` with pluggable
+/// [`ManifestStore`] and [`ChunkStore`] backends.
+#[derive(Debug, Clone)]
+pub struct TextCas<M, C> {
+    manifests: M,
+    chunks: C,
+    chunk_config: ChunkConfig,
+}
+
+impl<M, C> TextCas<M, C>
+where
+    M: ManifestStore,
+    C: ChunkStore,
+{
+    pub fn new(manifests: M, chunks: C) -> Self {
+        Self {
+            manifests,
+            chunks,
+            chunk_config: ChunkConfig::default(),
+        }
+    }
+
+    pub fn with_chunk_config(mut self, chunk_config: ChunkConfig) -> Self {
+        self.chunk_config = chunk_config;
+        self
+    }
+
+    pub fn manifest_store(&self) -> &M {
+        &self.manifests
+    }
+
+    pub fn chunk_store(&self) -> &C {
+        &self.chunks
+    }
+
+    /// Chunk `text`, persist new chunks scoped to `scope_id`, and append a new immutable version.
+    pub async fn save_version(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        text: &str,
+        opts: SaveOptions,
+    ) -> Result<SaveResult, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+
+        let chunked = chunk_text(text, &self.chunk_config);
+        let unique_chunk_count = chunked.chunks.len();
+        let chunks_written = if chunked.chunks.is_empty() {
+            0
+        } else {
+            self.chunks.put_chunks(scope_id, &chunked.chunks).await?
+        };
+        let chunks_reused = unique_chunk_count.saturating_sub(chunks_written);
+
+        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
+        let draft = ManifestDraft {
+            hash_alg: self.chunk_config.hash_alg,
+            scope_id: scope_id.to_string(),
+            doc_id: doc_id.to_string(),
+            restored_from: None,
+            created_at,
+            author: opts.author,
+            message: opts.message,
+            total_bytes: chunked.total_bytes,
+            content_hash: chunked.content_hash,
+            entries: chunked.entries,
+        };
+
+        let manifest = self.manifests.append_manifest(draft).await?;
+
+        Ok(SaveResult {
+            manifest,
+            chunks_written,
+            chunks_reused,
+        })
+    }
+
+    /// Fetch a specific version manifest without loading its chunk bodies.
+    pub async fn get_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<Manifest, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        self.manifests
+            .get_manifest(scope_id, doc_id, version)
+            .await?
+            .ok_or_else(|| StoreError::VersionNotFound {
+                scope_id: scope_id.to_string(),
+                doc_id: doc_id.to_string(),
+                version,
+            })
+    }
+
+    /// Fetch and reconstruct a specific version, verifying chunk integrity and `content_hash`.
+    pub async fn get_version(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<GetResult, StoreError> {
+        let manifest = self.get_manifest(scope_id, doc_id, version).await?;
+        let text = self.reconstruct_for_manifest(&manifest).await?;
+        Ok(GetResult { manifest, text })
+    }
+
+    /// Fetch and reconstruct the latest version of `(scope_id, doc_id)`.
+    pub async fn get_latest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<GetResult, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let manifest = self
+            .manifests
+            .get_latest_manifest(scope_id, doc_id)
+            .await?
+            .ok_or_else(|| StoreError::DocumentNotFound {
+                scope_id: scope_id.to_string(),
+                doc_id: doc_id.to_string(),
+            })?;
+        let text = self.reconstruct_for_manifest(&manifest).await?;
+        Ok(GetResult { manifest, text })
+    }
+
+    /// List all version summaries for `(scope_id, doc_id)` ordered by `version` ascending.
+    pub async fn list_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<VersionSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        self.manifests.list_manifests(scope_id, doc_id).await
+    }
+
+    /// Compute a two-stage diff between `old_version` and `new_version`.
+    ///
+    /// Unchanged chunks are skipped in Stage 1 and never fetched from [`ChunkStore`].
+    pub async fn diff(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        old_version: u64,
+        new_version: u64,
+    ) -> Result<DiffResult, StoreError> {
+        let old_manifest = self.get_manifest(scope_id, doc_id, old_version).await?;
+        let new_manifest = self.get_manifest(scope_id, doc_id, new_version).await?;
+
+        let plan = plan_diff(&old_manifest, &new_manifest)?;
+        let chunks = if plan.required_hashes().is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks
+                .get_chunks(scope_id, plan.required_hashes())
+                .await?
+        };
+
+        Ok(execute_diff(&old_manifest, &new_manifest, &plan, &chunks)?)
+    }
+
+    /// Restore any historical `target_version` by verifying its chunks and appending a NEW
+    /// immutable version reusing the target's entries (`restored_from = Some(target_version)`).
+    pub async fn restore(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        target_version: u64,
+        opts: SaveOptions,
+    ) -> Result<Manifest, StoreError> {
+        let target = self.get_manifest(scope_id, doc_id, target_version).await?;
+        // Verify all referenced chunks are intact before recording the restored version.
+        let required = required_chunk_hashes(&target)?;
+        let chunks = if required.is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks.get_chunks(scope_id, &required).await?
+        };
+        let _ = verify_manifest_integrity(&target, &chunks)?;
+
+        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
+        let message = opts
+            .message
+            .or_else(|| Some(format!("restore version {}", target_version)));
+
+        let draft = ManifestDraft {
+            hash_alg: target.hash_alg,
+            scope_id: target.scope_id,
+            doc_id: target.doc_id,
+            restored_from: Some(target_version),
+            created_at,
+            author: opts.author,
+            message,
+            total_bytes: target.total_bytes,
+            content_hash: target.content_hash,
+            entries: target.entries,
+        };
+
+        self.manifests.append_manifest(draft).await
+    }
+
+    /// Verify full structural and cryptographic integrity of a stored version.
+    pub async fn verify(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<VerifyReport, StoreError> {
+        let manifest = self.get_manifest(scope_id, doc_id, version).await?;
+        let required = required_chunk_hashes(&manifest)?;
+        let chunks = if required.is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks.get_chunks(scope_id, &required).await?
+        };
+        Ok(verify_manifest_integrity(&manifest, &chunks)?)
+    }
+
+    async fn reconstruct_for_manifest(&self, manifest: &Manifest) -> Result<String, StoreError> {
+        let required = required_chunk_hashes(manifest)?;
+        let chunks = if required.is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks.get_chunks(&manifest.scope_id, &required).await?
+        };
+        Ok(reconstruct_text(manifest, &chunks)?)
+    }
+}

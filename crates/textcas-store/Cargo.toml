@@ -1,0 +1,25 @@
+[package]
+name = "textcas-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Async storage abstractions and pluggable backends (memory, fs, sqlite) for TextCAS"
+
+[features]
+default = ["memory", "fs", "sqlite"]
+memory = []
+fs = []
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+async-trait.workspace = true
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+textcas-core = { path = "../textcas-core" }
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,332 @@
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use textcas_core::{
+    hash_bytes, hash_str, validate_identifier, ChunkHash, ChunkPayload, CoreError, HashAlg,
+    Manifest, VersionSummary, SCHEMA_VERSION,
+};
+
+use crate::error::StoreError;
+use crate::traits::{ChunkStore, ManifestDraft, ManifestStore};
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Local filesystem backend for [`ManifestStore`] and [`ChunkStore`].
+///
+/// On-disk layout (all identifiers hashed to prevent path traversal and isolate scopes):
+/// ```text
+/// <root>/scopes/<sha256(scope_id)>/chunks/<hash[0..2]>/<hash>
+/// <root>/scopes/<sha256(scope_id)>/docs/<sha256(doc_id)>/v0000000001.json
+/// ```
+#[derive(Debug, Clone)]
+pub struct FsStore {
+    root: Arc<PathBuf>,
+    write_lock: Arc<Mutex<()>>,
+}
+
+impl FsStore {
+    /// Open or initialize a filesystem store at `root`.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let root_path = root.as_ref().to_path_buf();
+        fs::create_dir_all(root_path.join("scopes"))?;
+        Ok(Self {
+            root: Arc::new(root_path),
+            write_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        self.root.as_path()
+    }
+
+    fn scope_dir(&self, scope_id: &str) -> PathBuf {
+        let scope_key = hash_str(HashAlg::Sha256, scope_id);
+        self.root.join("scopes").join(scope_key.as_str())
+    }
+
+    fn chunk_path(&self, scope_id: &str, hash: &ChunkHash) -> PathBuf {
+        let h = hash.as_str();
+        self.scope_dir(scope_id)
+            .join("chunks")
+            .join(&h[0..2])
+            .join(h)
+    }
+
+    fn doc_dir(&self, scope_id: &str, doc_id: &str) -> PathBuf {
+        let doc_key = hash_str(HashAlg::Sha256, doc_id);
+        self.scope_dir(scope_id).join("docs").join(doc_key.as_str())
+    }
+
+    fn manifest_path(&self, scope_id: &str, doc_id: &str, version: u64) -> PathBuf {
+        self.doc_dir(scope_id, doc_id)
+            .join(format!("v{:010}.json", version))
+    }
+}
+
+fn atomic_create_immutable(target: &Path, data: &[u8]) -> Result<bool, StoreError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("obj");
+    let tmp_path = target.with_file_name(format!(".tmp-{}-{}-{}", file_name, pid, nonce));
+
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    // `hard_link` fails atomically with AlreadyExists without overwriting an existing object.
+    let link_res = fs::hard_link(&tmp_path, target);
+    let _ = fs::remove_file(&tmp_path);
+
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(StoreError::Io(e)),
+    }
+}
+
+fn parse_version_filename(name: &str) -> Option<u64> {
+    let stripped = name.strip_prefix('v')?.strip_suffix(".json")?;
+    stripped.parse::<u64>().ok().filter(|&v| v >= 1)
+}
+
+fn scan_doc_versions(doc_dir: &Path) -> Result<Vec<u64>, StoreError> {
+    if !doc_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut versions = Vec::new();
+    for entry in fs::read_dir(doc_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(v) = parse_version_filename(name) {
+                versions.push(v);
+            }
+        }
+    }
+    versions.sort_unstable();
+    Ok(versions)
+}
+
+#[async_trait]
+impl ChunkStore for FsStore {
+    async fn put_chunks(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+    ) -> Result<usize, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let payloads = chunks.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            for chunk in &payloads {
+                let actual = hash_bytes(HashAlg::Sha256, &chunk.bytes);
+                if actual != chunk.hash {
+                    return Err(StoreError::from(CoreError::HashMismatch {
+                        expected: chunk.hash.clone(),
+                        actual,
+                    }));
+                }
+            }
+
+            let mut inserted = 0usize;
+            for chunk in &payloads {
+                let target = this.chunk_path(&scope, &chunk.hash);
+                if target.exists() {
+                    continue;
+                }
+                if atomic_create_immutable(&target, &chunk.bytes)? {
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn get_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+    ) -> Result<HashMap<ChunkHash, Vec<u8>>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let hashes = hashes.to_vec();
+
+        tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::with_capacity(hashes.len());
+            for hash in hashes {
+                let path = this.chunk_path(&scope, &hash);
+                match fs::read(&path) {
+                    Ok(bytes) => {
+                        out.insert(hash, bytes);
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let path = self.chunk_path(scope_id, hash);
+        tokio::task::spawn_blocking(move || Ok(path.exists()))
+            .await
+            .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[async_trait]
+impl ManifestStore for FsStore {
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError> {
+        validate_identifier("scope_id", &draft.scope_id)?;
+        validate_identifier("doc_id", &draft.doc_id)?;
+
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+
+            let doc_dir = this.doc_dir(&draft.scope_id, &draft.doc_id);
+            fs::create_dir_all(&doc_dir)?;
+
+            // Retry a few times in case another OS process appended concurrently.
+            for _ in 0..16 {
+                let versions = scan_doc_versions(&doc_dir)?;
+                let latest = versions.last().copied().unwrap_or(0);
+                let version = latest + 1;
+                let parent_version = if latest == 0 { None } else { Some(latest) };
+
+                let manifest = Manifest {
+                    schema: SCHEMA_VERSION,
+                    hash_alg: draft.hash_alg,
+                    scope_id: draft.scope_id.clone(),
+                    doc_id: draft.doc_id.clone(),
+                    version,
+                    parent_version,
+                    restored_from: draft.restored_from,
+                    created_at: draft.created_at.clone(),
+                    author: draft.author.clone(),
+                    message: draft.message.clone(),
+                    total_bytes: draft.total_bytes,
+                    content_hash: draft.content_hash.clone(),
+                    entries: draft.entries.clone(),
+                };
+                manifest.validate_structure()?;
+
+                let payload = serde_json::to_vec_pretty(&manifest)?;
+                let target = this.manifest_path(&draft.scope_id, &draft.doc_id, version);
+                if atomic_create_immutable(&target, &payload)? {
+                    return Ok(manifest);
+                }
+            }
+
+            Err(StoreError::Internal(format!(
+                "concurrent version append retries exhausted for {}/{}",
+                draft.scope_id, draft.doc_id
+            )))
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn get_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<Option<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        if version == 0 {
+            return Ok(None);
+        }
+        let path = self.manifest_path(scope_id, doc_id, version);
+        tokio::task::spawn_blocking(move || match fs::read(&path) {
+            Ok(bytes) => {
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                Ok(Some(manifest))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::Io(e)),
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn get_latest_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let doc_dir = this.doc_dir(&scope, &doc);
+            let versions = scan_doc_versions(&doc_dir)?;
+            let Some(&latest) = versions.last() else {
+                return Ok(None);
+            };
+            let path = this.manifest_path(&scope, &doc, latest);
+            let bytes = fs::read(&path)?;
+            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            Ok(Some(manifest))
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<VersionSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let doc_dir = this.doc_dir(&scope, &doc);
+            let versions = scan_doc_versions(&doc_dir)?;
+            let mut summaries = Vec::with_capacity(versions.len());
+            for v in versions {
+                let path = this.manifest_path(&scope, &doc, v);
+                let bytes = fs::read(&path)?;
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                summaries.push(manifest.summary());
+            }
+            Ok(summaries)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "textcas-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sans-I/O pure Rust core engine for TextCAS (manifest, chunker, verification, two-stage diff)"
+
+[dependencies]
+hex.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
