@@ -1,0 +1,16 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Build & test artifacts
+bin/
+dist/
+coverage.out
+*.test
+*.db
+*.sqlite
+*.sqlite3
