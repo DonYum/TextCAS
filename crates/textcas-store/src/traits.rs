@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use textcas_core::{
-    verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest, ManifestEntry, VersionSummary,
+    tree::children as tree_children, verify_chunk, ChunkHash, ChunkPayload, CoreError, HashAlg,
+    Manifest, ManifestEntry, VersionSummary,
 };
 
 use crate::error::StoreError;
@@ -125,6 +127,18 @@ pub struct ScopeStats {
 /// Every operation requires `scope_id` so no backend exposes bare-hash global lookups.
 #[async_trait]
 pub trait ChunkStore: Send + Sync {
+    /// Local sidecar used to coordinate split-store publication with GC.
+    /// Decorators around a local backend should forward this method.
+    fn publication_lock_path(&self, _scope: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Optional opaque storage identity paired with [`ManifestStore::storage_identity`] so
+    /// [`crate::TextCas`] can verify both traits address the same backing store.
+    fn storage_identity(&self) -> Option<String> {
+        None
+    }
+
     /// Encoding requested by a decorator for a colocated atomic writer.
     fn compress_writes(&self) -> bool {
         false
@@ -169,9 +183,7 @@ pub trait ChunkStore: Send + Sync {
     async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError>;
 }
 
-/// Backends that own both tables can commit a whole operation on one connection.
-/// The supplied ChunkStore remains the read path and must address the same data.
-#[cfg(feature = "postgres")]
+/// Backends that own both tables can commit a whole operation atomically.
 #[async_trait]
 pub trait AtomicWriter: Send + Sync {
     async fn save_with_encoding(
@@ -206,8 +218,25 @@ pub trait AtomicWriter: Send + Sync {
 /// Storage abstraction for append-only version manifests.
 #[async_trait]
 pub trait ManifestStore: Send + Sync {
+    /// Local sidecar used to coordinate split-store publication with GC.
+    /// Decorators around a local backend should forward this method.
+    fn publication_lock_path(&self, _scope: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Optional opaque storage identity paired with [`ChunkStore::storage_identity`].
+    fn storage_identity(&self) -> Option<String> {
+        None
+    }
+
     #[cfg(feature = "postgres")]
     fn atomic_writer(&self) -> Option<&dyn AtomicWriter> {
+        None
+    }
+
+    /// Optional colocated atomic writer used when `ManifestStore` and `ChunkStore` share the same
+    /// [`Self::storage_identity`], making chunk+manifest writes atomic with respect to GC.
+    fn colocated_writer(&self) -> Option<&dyn AtomicWriter> {
         None
     }
 
@@ -240,4 +269,332 @@ pub trait ManifestStore: Send + Sync {
 
     /// List summaries for all documents stored under `scope_id`, ordered by `doc_id` ascending.
     async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError>;
+}
+
+/// Metadata for a physically stored chunk within a single scope, used by Mark-and-Sweep GC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunkMeta {
+    pub hash: ChunkHash,
+    pub size: u64,
+    /// Creation timestamp as UTC `(unix_secs, subsec_nanos)`.
+    pub created_at_unix: (i64, u32),
+}
+
+/// Outcome of [`ManifestMaintenance::put_manifest_exact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportManifestOutcome {
+    /// The manifest did not previously exist and was inserted.
+    Inserted,
+    /// An identical manifest already existed at `(scope_id, doc_id, version)` and was skipped.
+    SkippedIdentical,
+}
+
+/// Default grace period for [`GcOptions::default`] (5 minutes) to protect concurrent in-flight
+/// writers from premature chunk reclamation.
+pub const DEFAULT_GC_MIN_AGE: Duration = Duration::from_secs(300);
+
+/// Options for [`crate::TextCas::delete_document_with_options`] and
+/// [`crate::TextCas::delete_scope_with_options`].
+///
+/// Defaults to `dry_run = true` (safe preview with zero side effects).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteOptions {
+    /// When `true` (default), compute deletion counts without deleting any data.
+    pub dry_run: bool,
+}
+
+impl Default for DeleteOptions {
+    fn default() -> Self {
+        Self { dry_run: true }
+    }
+}
+
+/// Retention policy for pruning old versions of a document or scope.
+///
+/// Semantics:
+/// - Defaults to `dry_run = true` (safe preview with zero side effects).
+/// - Always keeps at least the latest version of every document (use `delete_document` to remove
+///   an entire document).
+/// - When both `retain_latest_n` and `retain_after` are specified, versions matching EITHER
+///   condition are retained (union), keeping a contiguous suffix `[min_retained..=latest]` so
+///   the surviving history has no interior gaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunePolicy {
+    /// Keep at least the latest `N` versions (effective floor is 1).
+    pub retain_latest_n: Option<usize>,
+    /// Keep versions whose `created_at` timestamp is at or after this RFC 3339 timestamp.
+    pub retain_after: Option<String>,
+    /// When `true` (default), compute prune counts without deleting any manifests.
+    pub dry_run: bool,
+}
+
+impl Default for PrunePolicy {
+    fn default() -> Self {
+        Self {
+            retain_latest_n: None,
+            retain_after: None,
+            dry_run: true,
+        }
+    }
+}
+
+/// Result of [`crate::TextCas::delete_document`] / [`crate::TextCas::delete_document_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteDocumentReport {
+    pub scope_id: String,
+    pub doc_id: String,
+    pub deleted_versions: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of [`crate::TextCas::delete_scope`] / [`crate::TextCas::delete_scope_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteScopeReport {
+    pub scope_id: String,
+    pub deleted_documents: u64,
+    pub deleted_versions: u64,
+    pub deleted_chunks: u64,
+    pub deleted_chunk_bytes: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of [`crate::TextCas::prune_document`] or [`crate::TextCas::prune_scope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub scope_id: String,
+    pub doc_id: Option<String>,
+    pub scanned_documents: u64,
+    pub pruned_documents: u64,
+    pub pruned_versions: u64,
+    pub retained_versions: u64,
+    pub dry_run: bool,
+}
+
+/// Configuration for scope-isolated Mark-and-Sweep GC.
+///
+/// Defaults to `dry_run = true` and `min_age = DEFAULT_GC_MIN_AGE` (5 minutes) for safe-by-default
+/// maintenance operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcOptions {
+    /// When `true` (default), compute reclaimable chunks without deleting any data.
+    pub dry_run: bool,
+    /// Grace period: unreferenced chunks younger than `min_age` are never deleted, protecting
+    /// concurrent writers whose chunks have landed before their manifest commits.
+    pub min_age: Duration,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            min_age: DEFAULT_GC_MIN_AGE,
+        }
+    }
+}
+
+/// Report returned by [`crate::TextCas::gc`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub scanned_manifests: u64,
+    pub reachable_chunks: u64,
+    pub reclaimed_chunks: u64,
+    pub reclaimed_bytes: u64,
+    pub dry_run: bool,
+}
+
+/// Implemented by backends that own both manifests and chunks so Mark-and-Sweep GC and archive
+/// import can execute atomically against concurrent writers and GC in the same scope.
+#[async_trait]
+pub trait AtomicGc: Send + Sync {
+    async fn atomic_gc(&self, scope_id: &str, opts: GcOptions) -> Result<GcReport, StoreError>;
+
+    /// Atomically validate conflict/chain invariants and commit all chunks and manifests of an
+    /// archive import under a single transaction/lock so concurrent GC cannot reclaim in-flight
+    /// chunks before manifests are published.
+    ///
+    /// Returns `(chunks_written, manifests_inserted, manifests_skipped)`.
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64), StoreError>;
+}
+
+/// Optional lifecycle and migration extensions for [`ManifestStore`] implementations.
+///
+/// Kept separate from [`ManifestStore`] so append-only / read-only stores remain minimal while
+/// supporting full lifecycle operations even when `ManifestStore` and `ChunkStore` are distinct
+/// backends.
+#[async_trait]
+pub trait ManifestMaintenance: Send + Sync {
+    /// Optional atomic GC handle for backends owning both manifests and chunks.
+    fn atomic_gc(&self) -> Option<&dyn AtomicGc> {
+        None
+    }
+
+    /// Delete all version manifests for `(scope_id, doc_id)`. Returns deleted version count.
+    async fn delete_document_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, StoreError>;
+
+    /// Delete all manifests across all documents strictly within `scope_id`.
+    /// Returns `(deleted_documents, deleted_versions)`.
+    async fn delete_scope_manifests(&self, scope_id: &str) -> Result<(u64, u64), StoreError>;
+
+    /// Delete the specified version numbers for `(scope_id, doc_id)`.
+    /// Returns the number of deleted versions.
+    async fn delete_manifest_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        versions: &[u64],
+    ) -> Result<u64, StoreError>;
+
+    /// List all full manifests in `scope_id` ordered by `(doc_id, version)` ascending.
+    async fn list_scope_manifests(&self, scope_id: &str) -> Result<Vec<Manifest>, StoreError>;
+
+    /// List all full manifests for `(scope_id, doc_id)` ordered by `version` ascending.
+    async fn list_doc_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<Manifest>, StoreError>;
+
+    /// Insert an exact pre-built manifest preserving its original `version`, `parent_version`,
+    /// `restored_from`, `created_at`, and metadata.
+    ///
+    /// If `(scope_id, doc_id, version)` already exists with identical content and metadata,
+    /// returns [`ImportManifestOutcome::SkippedIdentical`]. If it exists with differing content
+    /// or metadata, returns [`StoreError::Integrity`].
+    async fn put_manifest_exact(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<ImportManifestOutcome, StoreError>;
+}
+
+/// Optional lifecycle and GC extensions for [`ChunkStore`] implementations.
+#[async_trait]
+pub trait ChunkMaintenance: Send + Sync {
+    /// List metadata for all chunks stored strictly within `scope_id`.
+    async fn list_scope_chunks(&self, scope_id: &str) -> Result<Vec<StoredChunkMeta>, StoreError>;
+
+    /// Delete the specified chunk hashes strictly within `scope_id`.
+    ///
+    /// When `created_before_unix` is `Some(cutoff)`, implementations MUST enforce inside their
+    /// delete critical section that only chunks created at or before `cutoff` are removed,
+    /// preventing TOCTOU races with concurrent writes.
+    ///
+    /// Returns `(deleted_chunks, deleted_bytes)`.
+    async fn delete_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64), StoreError>;
+
+    /// Delete all chunks strictly within `scope_id`.
+    /// Returns `(deleted_chunks, deleted_bytes)`.
+    async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError>;
+}
+
+/// Unified maintenance trait automatically implemented for any backend implementing both
+/// [`ManifestMaintenance`] and [`ChunkMaintenance`].
+pub trait MaintenanceStore: ManifestMaintenance + ChunkMaintenance {}
+
+impl<T: ManifestMaintenance + ChunkMaintenance> MaintenanceStore for T {}
+
+/// Strictly collect all reachable chunk and tree hashes for `manifests` within `scope_id`.
+///
+/// Fails closed if any referenced `ManifestEntry::Tree` node is missing or fails canonical
+/// `textcas_core::tree::children` verification so GC never sweeps chunks when tree reachability
+/// is incomplete.
+pub(crate) fn collect_reachable_chunks_sync<F>(
+    scope_id: &str,
+    manifests: &[Manifest],
+    mut load_chunk: F,
+) -> Result<HashSet<ChunkHash>, StoreError>
+where
+    F: FnMut(&ChunkHash) -> Result<Option<Vec<u8>>, StoreError>,
+{
+    let mut reachable: HashSet<ChunkHash> = HashSet::new();
+    let mut visited_trees: HashSet<ChunkHash> = HashSet::new();
+    let mut tree_queue: VecDeque<(HashAlg, ManifestEntry)> = VecDeque::new();
+
+    for manifest in manifests {
+        manifest.validate_structure()?;
+        manifest.validate_identity(scope_id, &manifest.doc_id, Some(manifest.version))?;
+        for entry in &manifest.entries {
+            match entry {
+                ManifestEntry::Inline { .. } => {}
+                ManifestEntry::Chunk { hash, .. } => {
+                    reachable.insert(hash.clone());
+                }
+                ManifestEntry::Tree { hash, .. } => {
+                    reachable.insert(hash.clone());
+                    if visited_trees.insert(hash.clone()) {
+                        tree_queue.push_back((manifest.hash_alg, entry.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some((alg, tree_entry)) = tree_queue.pop_front() {
+        let ManifestEntry::Tree { ref hash, .. } = tree_entry else {
+            continue;
+        };
+        let bytes = load_chunk(hash)?
+            .ok_or_else(|| StoreError::from(CoreError::MissingChunk { hash: hash.clone() }))?;
+        let children = tree_children(alg, &tree_entry, &bytes)?;
+        for child in children {
+            match child {
+                ManifestEntry::Inline { .. } => {}
+                ManifestEntry::Chunk { hash, .. } => {
+                    reachable.insert(hash);
+                }
+                ManifestEntry::Tree { ref hash, .. } => {
+                    reachable.insert(hash.clone());
+                    if visited_trees.insert(hash.clone()) {
+                        tree_queue.push_back((alg, child));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(reachable)
+}
+
+/// Verify that combining `existing_versions` and `incoming_versions` for `(scope_id, doc_id)`
+/// produces a contiguous range `[min_ver..=max_ver]` with zero interior version gaps.
+pub(crate) fn check_combined_version_continuity(
+    scope_id: &str,
+    doc_id: &str,
+    existing_versions: &[u64],
+    incoming_versions: &[u64],
+) -> Result<(), StoreError> {
+    if existing_versions.is_empty() || incoming_versions.is_empty() {
+        return Ok(());
+    }
+    let mut combined: BTreeSet<u64> = existing_versions.iter().copied().collect();
+    combined.extend(incoming_versions.iter().copied());
+    let Some(&min_ver) = combined.iter().next() else {
+        return Ok(());
+    };
+    for (idx, &v) in combined.iter().enumerate() {
+        let expected = min_ver + idx as u64;
+        if v != expected {
+            return Err(StoreError::Integrity(format!(
+                "importing {}/{} would create a version gap: missing v{} (found v{})",
+                scope_id, doc_id, expected, v
+            )));
+        }
+    }
+    Ok(())
 }

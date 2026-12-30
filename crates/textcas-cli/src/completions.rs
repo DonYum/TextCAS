@@ -88,7 +88,7 @@ fn generate_bash(cmd: &Command) -> String {
             );
         }
     }
-    let _ = writeln!(out, "        --file|-f|--output|-o|--store)");
+    let _ = writeln!(out, "        --file|-f|--output|-o|--input|-i|--store)");
     let _ = writeln!(out, "            COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;");
     let _ = writeln!(out, "    esac");
     let _ = writeln!(out);
@@ -205,7 +205,7 @@ fn generate_zsh(cmd: &Command) -> String {
                         zsh_escape(&help),
                         vals.join(" ")
                     );
-                } else if long == "file" || long == "output" {
+                } else if long == "file" || long == "output" || long == "input" {
                     let _ = writeln!(
                         out,
                         "                        '--{long}[{}]:file:_files' \\",
@@ -301,7 +301,7 @@ fn write_fish_arg(out: &mut String, bin: &str, subcmd: Option<&str>, arg: &Arg) 
     let vals = possible_values_str(arg);
     if !vals.is_empty() {
         let _ = write!(line, " -r -a '{}'", vals.join(" "));
-    } else if long == "file" || long == "output" || long == "store" {
+    } else if long == "file" || long == "output" || long == "input" || long == "store" {
         let _ = write!(line, " -r -F");
     } else if arg.get_action().takes_values() {
         let _ = write!(line, " -r");
