@@ -1415,7 +1415,7 @@ fn diff_changed_segment(
     let new_slice_count = new_slices.len();
 
     let mut line_scratch = DiffScratch::default();
-    let ops = diff_str_slices(&old_slices, &new_slices, &mut line_scratch, true);
+    let ops = diff_str_slices(&old_slices, &new_slices, &mut line_scratch);
 
     let old_line_offsets = compute_line_byte_offsets(old_byte_range.start, &old_slices);
     let new_line_offsets = compute_line_byte_offsets(new_byte_range.start, &new_slices);
@@ -1613,16 +1613,12 @@ fn split_lines_preserving_endings(text: &str) -> Vec<&str> {
 struct DiffScratch<'a> {
     map: HashMap<&'a str, u32>,
     old_ids: Vec<u32>,
-    new_ids: Vec<u32>,
     new_freq: Vec<u32>,
     filt_old_ids: Vec<u32>,
     filt_old_pos: Vec<usize>,
     filt_new_ids: Vec<u32>,
     filt_new_pos: Vec<usize>,
 }
-
-const EXACT_MYERS_AREA_LIMIT: usize = 262_144;
-const HISTOGRAM_MAX_OCCURRENCES: usize = 64;
 
 fn push_coalesced_op(ops: &mut Vec<DiffOp>, op: DiffOp) {
     match op {
@@ -1692,14 +1688,12 @@ fn push_gap_op(
 /// 1. Strips exact common prefix and suffix in `O(min(N, M))`.
 /// 2. Eliminates elements that do not occur on the opposite side (Hunt-Szymanski / GNU diff exact
 ///    reduction: such elements cannot belong to any common subsequence).
-/// 3. Runs exact Myers on the reduced `u32` ID slices when the reduced area is within
-///    `EXACT_MYERS_AREA_LIMIT`, or deterministic lowest-frequency histogram anchoring (falling
-///    back to exact Myers on sub-ranges) for very large common-heavy spans.
+/// 3. Runs Myers on the reduced sequences. Forcing a rare line to match can
+///    break a longer common subsequence when that line moves across repeated lines.
 fn diff_str_slices<'a>(
     old: &[&'a str],
     new: &[&'a str],
     scratch: &mut DiffScratch<'a>,
-    allow_histogram_anchor: bool,
 ) -> Vec<DiffOp> {
     let min_len = old.len().min(new.len());
     let mut pfx = 0usize;
@@ -1779,18 +1773,14 @@ fn diff_str_slices<'a>(
     } else {
         scratch.map.clear();
         scratch.old_ids.clear();
-        scratch.new_ids.clear();
         scratch.new_freq.clear();
         scratch.filt_old_ids.clear();
         scratch.filt_old_pos.clear();
         scratch.filt_new_ids.clear();
         scratch.filt_new_pos.clear();
 
-        if scratch.map.capacity() < mid_old.len() {
-            scratch.map.reserve(mid_old.len() - scratch.map.capacity());
-        }
+        scratch.map.reserve(mid_old.len());
         scratch.old_ids.reserve(mid_old.len());
-        scratch.new_ids.reserve(mid_new.len());
 
         let mut next_id = 0u32;
         for &s in mid_old {
@@ -1806,11 +1796,8 @@ fn diff_str_slices<'a>(
         for (j, &s) in mid_new.iter().enumerate() {
             if let Some(&id) = scratch.map.get(s) {
                 scratch.new_freq[id as usize] += 1;
-                scratch.new_ids.push(id);
                 scratch.filt_new_ids.push(id);
                 scratch.filt_new_pos.push(j);
-            } else {
-                scratch.new_ids.push(u32::MAX);
             }
         }
 
@@ -1832,21 +1819,11 @@ fn diff_str_slices<'a>(
                 pfx + mid_new.len(),
             );
         } else {
-            let filt_ops = if allow_histogram_anchor
-                && scratch
-                    .filt_old_ids
-                    .len()
-                    .saturating_mul(scratch.filt_new_ids.len())
-                    > EXACT_MYERS_AREA_LIMIT
-            {
-                diff_ids_histogram(&scratch.filt_old_ids, &scratch.filt_new_ids, next_id as usize)
-            } else {
-                capture_diff_slices(
-                    Algorithm::Myers,
-                    &scratch.filt_old_ids,
-                    &scratch.filt_new_ids,
-                )
-            };
+            let filt_ops = capture_diff_slices(
+                Algorithm::Myers,
+                &scratch.filt_old_ids,
+                &scratch.filt_new_ids,
+            );
 
             let mut cur_old = 0usize;
             let mut cur_new = 0usize;
@@ -1900,226 +1877,6 @@ fn diff_str_slices<'a>(
             },
         );
     }
-    ops
-}
-
-/// Deterministic histogram-anchored divide-and-conquer for very large common-heavy ID slices.
-/// Repeatedly splits around the longest common run seeded by the lowest-frequency shared ID,
-/// then falls back to exact Myers once sub-ranges fit within `EXACT_MYERS_AREA_LIMIT`.
-fn diff_ids_histogram(old: &[u32], new: &[u32], alphabet_size: usize) -> Vec<DiffOp> {
-    let mut ops = Vec::new();
-    let mut stack: Vec<(usize, usize, usize, usize)> = vec![(0, old.len(), 0, new.len())];
-    let mut old_counts = vec![0u32; alphabet_size];
-    let mut new_counts = vec![0u32; alphabet_size];
-    let mut touched = Vec::new();
-
-    while let Some((mut os, mut oe, mut ns, mut ne)) = stack.pop() {
-        let mut pfx = 0usize;
-        while os + pfx < oe && ns + pfx < ne && old[os + pfx] == new[ns + pfx] {
-            pfx += 1;
-        }
-        if pfx > 0 {
-            push_coalesced_op(
-                &mut ops,
-                DiffOp::Equal {
-                    old_index: os,
-                    new_index: ns,
-                    len: pfx,
-                },
-            );
-            os += pfx;
-            ns += pfx;
-        }
-
-        let mut sfx = 0usize;
-        while oe - sfx > os && ne - sfx > ns && old[oe - 1 - sfx] == new[ne - 1 - sfx] {
-            sfx += 1;
-        }
-        let mid_oe = oe - sfx;
-        let mid_ne = ne - sfx;
-
-        if sfx > 0 {
-            // Defer suffix equal until after middle is emitted by pushing suffix frame first.
-            stack.push((mid_oe, oe, mid_ne, ne));
-            oe = mid_oe;
-            ne = mid_ne;
-        }
-
-        let n = oe - os;
-        let m = ne - ns;
-        if n == 0 || m == 0 {
-            push_gap_op(&mut ops, os, oe, ns, ne);
-            continue;
-        }
-
-        if n.saturating_mul(m) <= EXACT_MYERS_AREA_LIMIT {
-            for op in capture_diff_slices(Algorithm::Myers, &old[os..oe], &new[ns..ne]) {
-                let shifted = match op {
-                    DiffOp::Equal {
-                        old_index,
-                        new_index,
-                        len,
-                    } => DiffOp::Equal {
-                        old_index: os + old_index,
-                        new_index: ns + new_index,
-                        len,
-                    },
-                    DiffOp::Delete {
-                        old_index,
-                        old_len,
-                        new_index,
-                    } => DiffOp::Delete {
-                        old_index: os + old_index,
-                        old_len,
-                        new_index: ns + new_index,
-                    },
-                    DiffOp::Insert {
-                        old_index,
-                        new_index,
-                        new_len,
-                    } => DiffOp::Insert {
-                        old_index: os + old_index,
-                        new_index: ns + new_index,
-                        new_len,
-                    },
-                    DiffOp::Replace {
-                        old_index,
-                        old_len,
-                        new_index,
-                        new_len,
-                    } => DiffOp::Replace {
-                        old_index: os + old_index,
-                        old_len,
-                        new_index: ns + new_index,
-                        new_len,
-                    },
-                };
-                push_coalesced_op(&mut ops, shifted);
-            }
-            continue;
-        }
-
-        touched.clear();
-        for &id in &old[os..oe] {
-            let idx = id as usize;
-            if old_counts[idx] == 0 {
-                touched.push(idx);
-            }
-            old_counts[idx] += 1;
-        }
-        for &id in &new[ns..ne] {
-            let idx = id as usize;
-            if old_counts[idx] > 0 {
-                new_counts[idx] += 1;
-            }
-        }
-
-        let mut best_id: Option<u32> = None;
-        let mut best_score = usize::MAX;
-        for &idx in &touched {
-            let oc = old_counts[idx] as usize;
-            let nc = new_counts[idx] as usize;
-            if nc > 0 && oc <= HISTOGRAM_MAX_OCCURRENCES && nc <= HISTOGRAM_MAX_OCCURRENCES {
-                let score = oc.max(nc);
-                if score < best_score {
-                    best_score = score;
-                    best_id = Some(idx as u32);
-                    if score == 1 {
-                        break;
-                    }
-                }
-            }
-        }
-
-        for &idx in &touched {
-            old_counts[idx] = 0;
-            new_counts[idx] = 0;
-        }
-
-        let Some(anchor_id) = best_id else {
-            // No low-frequency shared anchor; fall back to exact Myers on this sub-span.
-            for op in capture_diff_slices(Algorithm::Myers, &old[os..oe], &new[ns..ne]) {
-                let shifted = match op {
-                    DiffOp::Equal {
-                        old_index,
-                        new_index,
-                        len,
-                    } => DiffOp::Equal {
-                        old_index: os + old_index,
-                        new_index: ns + new_index,
-                        len,
-                    },
-                    DiffOp::Delete {
-                        old_index,
-                        old_len,
-                        new_index,
-                    } => DiffOp::Delete {
-                        old_index: os + old_index,
-                        old_len,
-                        new_index: ns + new_index,
-                    },
-                    DiffOp::Insert {
-                        old_index,
-                        new_index,
-                        new_len,
-                    } => DiffOp::Insert {
-                        old_index: os + old_index,
-                        new_index: ns + new_index,
-                        new_len,
-                    },
-                    DiffOp::Replace {
-                        old_index,
-                        old_len,
-                        new_index,
-                        new_len,
-                    } => DiffOp::Replace {
-                        old_index: os + old_index,
-                        old_len,
-                        new_index: ns + new_index,
-                        new_len,
-                    },
-                };
-                push_coalesced_op(&mut ops, shifted);
-            }
-            continue;
-        };
-
-        // Find the longest contiguous matching run passing through any pair of `anchor_id`.
-        let old_occ: Vec<usize> = (os..oe).filter(|&i| old[i] == anchor_id).collect();
-        let new_occ: Vec<usize> = (ns..ne).filter(|&j| new[j] == anchor_id).collect();
-        let mut best_run = (old_occ[0], new_occ[0], 1usize);
-        for &oi in &old_occ {
-            for &nj in &new_occ {
-                let mut a = oi;
-                let mut b = nj;
-                while a > os && b > ns && old[a - 1] == new[b - 1] {
-                    a -= 1;
-                    b -= 1;
-                }
-                let mut a_end = oi + 1;
-                let mut b_end = nj + 1;
-                while a_end < oe && b_end < ne && old[a_end] == new[b_end] {
-                    a_end += 1;
-                    b_end += 1;
-                }
-                let run_len = a_end - a;
-                if run_len > best_run.2 {
-                    best_run = (a, b, run_len);
-                }
-            }
-        }
-
-        let (ao, an, alen) = best_run;
-        // LIFO stack: push right sub-problem, then anchor equal, then left sub-problem.
-        if ao + alen < oe || an + alen < ne {
-            stack.push((ao + alen, oe, an + alen, ne));
-        }
-        stack.push((ao, ao + alen, an, an + alen));
-        if os < ao || ns < an {
-            stack.push((os, ao, ns, an));
-        }
-    }
-
     ops
 }
 
@@ -2192,7 +1949,7 @@ fn compute_inline_spans_with_scratch<'a>(
     new_slices.clear();
     new_slices.extend(new_tokens.iter().map(|t| t.text));
 
-    let ops = diff_str_slices(old_slices, new_slices, scratch, false);
+    let ops = diff_str_slices(old_slices, new_slices, scratch);
 
     let mut old_spans: Vec<InlineSpan> = Vec::new();
     let mut new_spans: Vec<InlineSpan> = Vec::new();

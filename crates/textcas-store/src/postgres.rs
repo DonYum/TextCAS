@@ -1122,41 +1122,40 @@ impl AtomicGc for PostgresStore {
             });
         }
 
-        let summary_row = match cutoff {
+        let deleted_rows = match cutoff {
             Some(cut) => {
                 let cutoff_time = unix_nanos_to_system_time(cut);
-                tx.query_one(
-                    "WITH deleted AS (
-                         DELETE FROM textcas_chunks
-                         WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
-                         RETURNING size
-                     )
-                     SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint FROM deleted",
+                tx.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
+                     RETURNING size",
                     &[&scope, &candidate_hashes, &cutoff_time],
                 )
                 .await?
             }
             None => {
-                tx.query_one(
-                    "WITH deleted AS (
-                         DELETE FROM textcas_chunks
-                         WHERE scope_id = $1 AND hash = ANY($2)
-                         RETURNING size
-                     )
-                     SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint FROM deleted",
+                tx.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2)
+                     RETURNING size",
                     &[&scope, &candidate_hashes],
                 )
                 .await?
             }
         };
-        let reclaimed_chunks: i64 = summary_row.try_get(0)?;
-        let reclaimed_bytes: i64 = summary_row.try_get(1)?;
+        let mut reclaimed_chunks = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        for row in deleted_rows {
+            let size: i64 = row.try_get(0)?;
+            reclaimed_chunks += 1;
+            reclaimed_bytes += size.max(0) as u64;
+        }
         tx.commit().await?;
         Ok(GcReport {
             scanned_manifests,
             reachable_chunks,
-            reclaimed_chunks: reclaimed_chunks.max(0) as u64,
-            reclaimed_bytes: reclaimed_bytes.max(0) as u64,
+            reclaimed_chunks,
+            reclaimed_bytes,
             dry_run: false,
         })
     }
