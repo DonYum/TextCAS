@@ -709,3 +709,15 @@ func TestTreeVsLeafSameHashDiffDirections(t *testing.T) {
 		}
 	})
 }
+
+func TestConflictingInlineDiff(t *testing.T) {
+	old := &Manifest{Schema: 1, ScopeID: "s", DocID: "d", Version: 1, CreatedAt: "2026-01-01T00:00:00Z", HashAlg: HashAlgSHA256, TotalBytes: 4, ContentHash: SHA256Hex([]byte("east")), Entries: []ManifestEntry{{Type: EntryTypeInline, Text: "left"}}}
+	other := *old
+	other.Entries = []ManifestEntry{{Type: EntryTypeInline, Text: "ea"}, {Type: EntryTypeInline, Text: "st"}}
+	if _, err := PlanDiff(old, &other); !errors.Is(err, ErrInvalidDiffPlan) {
+		t.Fatalf("contradictory version: %v", err)
+	}
+	if _, err := PlanDiffAgainstText(old, "east", ChunkConfig{InlineThreshold: 0}); !errors.Is(err, ErrInvalidDiffPlan) {
+		t.Fatalf("contradictory draft: %v", err)
+	}
+}

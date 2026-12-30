@@ -1,6 +1,7 @@
 package textcas
 
 import (
+	"bytes"
 	"sort"
 	"strings"
 )
@@ -97,7 +98,13 @@ func ChunkText(text string, cfg ChunkConfig) ChunkedDocument {
 		}
 		raw := []byte(segment)
 		h := SHA256Hex(raw)
-		if _, exists := unique[h]; !exists {
+		if previous, exists := unique[h]; exists {
+			if !bytes.Equal(previous, raw) {
+				// Preserve the text without publishing an ambiguous reference.
+				entries = append(entries, ManifestEntry{Type: EntryTypeInline, Text: segment})
+				return
+			}
+		} else {
 			unique[h] = raw
 		}
 		entries = append(entries, ManifestEntry{

@@ -1,6 +1,7 @@
 package textcas
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"strings"
@@ -60,7 +61,11 @@ func NormalizeChunksForWrite(alg HashAlg, chunks []ChunkPayload) ([]ChunkPayload
 		if _, err := VerifyChunk(alg, c.Hash, uint64(len(c.Bytes)), c.Bytes); err != nil {
 			return nil, err
 		}
-		if _, exists := unique[c.Hash]; !exists {
+		if previous, exists := unique[c.Hash]; exists {
+			if !bytes.Equal(previous, c.Bytes) {
+				return nil, fmt.Errorf("%w: conflicting plaintext for %s", ErrHashMismatch, c.Hash)
+			}
+		} else {
 			cp := make([]byte, len(c.Bytes))
 			copy(cp, c.Bytes)
 			unique[c.Hash] = cp

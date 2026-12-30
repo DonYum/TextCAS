@@ -183,7 +183,7 @@ where
                     {
                         // Verify the returned manifest and all referenced chunks before
                         // reporting `unchanged = true`, performing zero writes.
-                        self.verify_manifest_chunks(scope_id, &existing).await?;
+                        self.verify_unchanged(scope_id, &existing, text).await?;
                         return Ok(SaveResult {
                             manifest: existing,
                             chunks_written: 0,
@@ -218,7 +218,7 @@ where
             appended
                 .manifest
                 .validate_identity(scope_id, doc_id, None)?;
-            self.verify_manifest_chunks(scope_id, &appended.manifest)
+            self.verify_unchanged(scope_id, &appended.manifest, text)
                 .await?;
         }
 
@@ -652,16 +652,14 @@ where
         Ok(())
     }
 
-    async fn verify_manifest_chunks(
+    async fn verify_unchanged(
         &self,
         scope_id: &str,
         manifest: &Manifest,
+        text: &str,
     ) -> Result<(), StoreError> {
-        let chunks = self
-            .resolve_chunks(scope_id, |map| missing_chunks(manifest, map))
-            .await?;
-        let _ = verify_manifest_integrity(manifest, &chunks)?;
-        Ok(())
+        let previous = self.reconstruct_for_manifest(scope_id, manifest).await?;
+        crate::reuse::same_bytes(previous.as_bytes(), text.as_bytes())
     }
 
     async fn reconstruct_for_manifest(

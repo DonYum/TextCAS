@@ -60,6 +60,25 @@ pub struct ChunkedDocument {
     pub content_hash: ChunkHash,
 }
 
+// Leaves and serialized nodes share one address space, even within a single document.
+#[derive(Default)]
+pub(crate) struct Payloads {
+    unique: HashMap<[u8; 32], (ChunkHash, Vec<u8>)>,
+    conflict: bool,
+}
+
+impl Payloads {
+    pub(crate) fn intern(&mut self, digest: [u8; 32], bytes: &[u8]) -> ChunkHash {
+        if let Some((hash, previous)) = self.unique.get(&digest) {
+            self.conflict |= previous != bytes;
+            return hash.clone();
+        }
+        let hash = digest_to_chunk_hash(&digest);
+        self.unique.insert(digest, (hash.clone(), bytes.to_vec()));
+        hash
+    }
+}
+
 /// Split `text` losslessly into inline entries and content-addressed chunks.
 ///
 /// Concatenating the text of every entry in `ChunkedDocument::entries` is guaranteed
@@ -77,7 +96,7 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
     }
 
     let max_chunk_limit = config.max_chunk_bytes.map(|n| n.max(4));
-    let mut unique_chunks: HashMap<[u8; 32], (ChunkHash, Vec<u8>)> = HashMap::new();
+    let mut payloads = Payloads::default();
     let mut doc_hasher = StreamHasher::new(config.hash_alg);
     let mut entries = Vec::new();
     let mut single_chunk_digest: Option<[u8; 32]> = None;
@@ -90,7 +109,7 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
                 segment,
                 limit,
                 config.hash_alg,
-                &mut unique_chunks,
+                &mut payloads,
             ));
         } else if segment.len() < config.inline_threshold {
             doc_hasher.update(bytes);
@@ -105,13 +124,7 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
                 doc_hasher.update(bytes);
             }
             let size = bytes.len() as u64;
-            let hash = if let Some((existing_hash, _)) = unique_chunks.get(&digest) {
-                existing_hash.clone()
-            } else {
-                let hash = digest_to_chunk_hash(&digest);
-                unique_chunks.insert(digest, (hash.clone(), bytes.to_vec()));
-                hash
-            };
+            let hash = payloads.intern(digest, bytes);
             entries.push(ManifestEntry::Chunk { hash, size });
         }
     };
@@ -147,8 +160,22 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
         None => doc_hasher.finalize(),
     };
 
+    // The public chunker is infallible. Never publish ambiguous references:
+    // inline the original text losslessly if this document has conflicting payloads.
+    if payloads.conflict {
+        return ChunkedDocument {
+            entries: vec![ManifestEntry::Inline {
+                text: text.to_owned(),
+            }],
+            chunks: Vec::new(),
+            total_bytes,
+            content_hash,
+        };
+    }
+
     // Raw SHA-256 byte ordering is strictly identical to lowercase hex string ordering.
-    let mut sorted_chunks: Vec<([u8; 32], ChunkPayload)> = unique_chunks
+    let mut sorted_chunks: Vec<([u8; 32], ChunkPayload)> = payloads
+        .unique
         .into_iter()
         .map(|(digest, (hash, bytes))| (digest, ChunkPayload { hash, bytes }))
         .collect();
@@ -227,4 +254,20 @@ fn next_blank_line_cut(bytes: &[u8], start: usize) -> usize {
         i = next;
     }
     len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_key_distinguishes_identical_and_conflicting_payloads() {
+        let mut table = Payloads::default();
+        let key = [7; 32];
+        table.intern(key, b"left");
+        table.intern(key, b"left");
+        assert!(!table.conflict);
+        table.intern(key, b"east");
+        assert!(table.conflict);
+    }
 }

@@ -7,9 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use textcas_core::{
-    tree::missing_chunks, validate_identifier, validate_rfc3339_timestamp, verify_chunk,
-    verify_manifest_integrity, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
-    VersionSummary, SCHEMA_VERSION,
+    validate_identifier, validate_rfc3339_timestamp, ChunkHash, ChunkPayload, CoreError, HashAlg,
+    Manifest, VersionSummary, SCHEMA_VERSION,
 };
 
 use crate::error::StoreError;
@@ -235,13 +234,17 @@ impl SqliteStore {
     }
 }
 
-fn verify_manifest_in_tx(tx: &Transaction<'_>, manifest: &Manifest) -> Result<(), TxAttemptError> {
+fn verify_manifest_in_tx(
+    tx: &Transaction<'_>,
+    manifest: &Manifest,
+    candidate: Option<crate::reuse::Candidate<'_>>,
+) -> Result<(), TxAttemptError> {
     let mut select_stmt = tx
         .prepare_cached("SELECT data FROM chunks WHERE scope_id = ?1 AND hash = ?2")
         .map_err(map_sqlite_tx_err)?;
     let mut bodies = HashMap::new();
     loop {
-        let keys = missing_chunks(manifest, &bodies)?;
+        let keys = crate::reuse::missing(manifest, &mut bodies, candidate)?;
         if keys.is_empty() {
             break;
         }
@@ -259,7 +262,7 @@ fn verify_manifest_in_tx(tx: &Transaction<'_>, manifest: &Manifest) -> Result<()
             bodies.insert(hash, decoded);
         }
     }
-    let _ = verify_manifest_integrity(manifest, &bodies)?;
+    crate::reuse::verify_stored(manifest, bodies, candidate)?;
     Ok(())
 }
 
@@ -316,7 +319,6 @@ fn write_chunks_in_tx(
                 lookup()?.ok_or_else(|| map_sqlite_tx_err(rusqlite::Error::QueryReturnedNoRows))?
             }
         };
-        let expected_size = chunk.bytes.len() as u64;
         if stored_size < 0 || (stored_size as usize) != stored_data.len() {
             return Err(TxAttemptError::Fatal(StoreError::from(
                 CoreError::SizeMismatch {
@@ -327,7 +329,7 @@ fn write_chunks_in_tx(
             )));
         }
         let decoded = crate::codec::decode(&chunk.hash, stored_data)?;
-        let _ = verify_chunk(HashAlg::Sha256, &chunk.hash, expected_size, &decoded)?;
+        crate::reuse::verify_existing(chunk, &decoded)?;
         touch_stmt
             .execute(params![scope, chunk.hash.as_str(), &now])
             .map_err(map_sqlite_tx_err)?;
@@ -593,7 +595,11 @@ impl AtomicWriter for SqliteStore {
                             && existing.total_bytes == draft.total_bytes
                             && existing.content_hash == draft.content_hash
                         {
-                            verify_manifest_in_tx(&tx, &existing)?;
+                            verify_manifest_in_tx(
+                                &tx,
+                                &existing,
+                                Some((&draft.entries, &normalized)),
+                            )?;
                             return Ok(SaveResult {
                                 manifest: existing,
                                 chunks_written: 0,
@@ -728,7 +734,7 @@ impl AtomicWriter for SqliteStore {
                 let target = decode_stored_manifest(&raw, &scope, &doc, target_version)?;
                 target.validate_structure()?;
                 target.validate_identity(&scope, &doc, Some(target_version))?;
-                verify_manifest_in_tx(&tx, &target)?;
+                verify_manifest_in_tx(&tx, &target, None)?;
 
                 let version = latest_u64 + 1;
                 let parent_version = if latest_u64 == 0 {
@@ -866,6 +872,7 @@ impl ManifestStore for SqliteStore {
                             && existing.total_bytes == draft.total_bytes
                             && existing.content_hash == draft.content_hash
                         {
+                            crate::reuse::verify_inline(&existing, &draft.entries)?;
                             return Ok(AppendResult {
                                 manifest: existing,
                                 unchanged: true,

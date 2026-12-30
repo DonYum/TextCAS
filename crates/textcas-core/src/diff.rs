@@ -168,6 +168,38 @@ pub struct DiffResult {
     pub stats: DiffStats,
 }
 
+// Only compare bytes visible without fetching skipped references. Walk by byte
+// offset since equal text may be split at different entry boundaries.
+fn check_inline_overlap(
+    mut left: &[ManifestEntry],
+    mut right: &[ManifestEntry],
+) -> Result<(), CoreError> {
+    let (mut a, mut b) = (0, 0);
+    while let (Some(x), Some(y)) = (left.first(), right.first()) {
+        let n = (x.byte_len() - a).min(y.byte_len() - b);
+        if let (ManifestEntry::Inline { text: l }, ManifestEntry::Inline { text: r }) = (x, y) {
+            if l.as_bytes()[a as usize..(a + n) as usize]
+                != r.as_bytes()[b as usize..(b + n) as usize]
+            {
+                return Err(CoreError::InvalidDiffPlan(
+                    "equal digest contradicts inline text".into(),
+                ));
+            }
+        }
+        a += n;
+        b += n;
+        if a == x.byte_len() {
+            left = &left[1..];
+            a = 0;
+        }
+        if b == y.byte_len() {
+            right = &right[1..];
+            b = 0;
+        }
+    }
+    Ok(())
+}
+
 /// **Stage 1 (Zero I/O)**: Align two manifests by entry content signature.
 ///
 /// Identical entries (including matching chunk hashes and even inline/chunk entries with
@@ -242,6 +274,26 @@ pub fn plan_diff_against_text(
         &draft_chunked.content_hash,
         false,
     )?;
+    for segment in &plan.segments {
+        if let PlanSegment::Unchanged {
+            old_entry_range,
+            new_byte_range,
+            ..
+        } = segment
+        {
+            let mut offset = new_byte_range.start as usize;
+            for entry in &manifest.entries[old_entry_range.clone()] {
+                if let ManifestEntry::Inline { text } = entry {
+                    if draft_text.as_bytes()[offset..offset + text.len()] != *text.as_bytes() {
+                        return Err(CoreError::InvalidDiffPlan(
+                            "equal digest contradicts draft text".into(),
+                        ));
+                    }
+                }
+                offset += entry.byte_len() as usize;
+            }
+        }
+    }
     if !plan.stats.is_identical
         && manifest
             .entries
@@ -288,6 +340,7 @@ fn plan_entries(
 ) -> Result<DiffPlan, CoreError> {
     // Fast path: identical full-document content_hash skips all chunk I/O.
     if old_content_hash == new_content_hash && old_total_bytes == new_total_bytes {
+        check_inline_overlap(old_entries, new_entries)?;
         let skipped_chunks = old_entries
             .iter()
             .filter(|e| !matches!(e, ManifestEntry::Inline { .. }))
@@ -449,6 +502,10 @@ fn align_entries(
             } => {
                 let old_range = old_index..(old_index + len);
                 let new_range = new_index..(new_index + len);
+                check_inline_overlap(
+                    &old_entries[old_range.clone()],
+                    &new_entries[new_range.clone()],
+                )?;
                 let chunk_count = old_entries[old_range.clone()]
                     .iter()
                     .filter(|e| !matches!(e, ManifestEntry::Inline { .. }))
