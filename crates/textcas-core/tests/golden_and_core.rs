@@ -1043,6 +1043,41 @@ fn huge_context_radius_does_not_overflow_or_panic() {
 }
 
 #[test]
+fn moving_one_rare_line_across_repeated_lines_keeps_the_long_match() {
+    let cfg = ChunkConfig {
+        inline_threshold: 0,
+        strategy: ChunkStrategy::BlankLineParagraph,
+        max_chunk_bytes: None,
+        ..Default::default()
+    };
+    let repeated = "A\n".repeat(600);
+    let (old, mut bodies) = make_manifest(1, &format!("X\n{repeated}"), &cfg);
+    let (new, right) = make_manifest(2, &format!("{repeated}X\n"), &cfg);
+    bodies.extend(right);
+    let plan = plan_diff(&old, &new).unwrap();
+    let opts = DiffOptions {
+        context_lines: Some(3),
+        inline_diff: true,
+    };
+    let result = execute_diff_with_options(&old, &new, &plan, &bodies, &opts).unwrap();
+    assert_eq!((result.stats.deleted_lines, result.stats.added_lines), (1, 1));
+    assert_eq!(result.hunks.len(), 2);
+    let head = &result.hunks[0];
+    let tail = &result.hunks[1];
+    assert_eq!((head.old_start_line, head.new_start_line), (Some(1), Some(1)));
+    assert_eq!(head.old_byte_range, 0..8);
+    assert_eq!(head.new_byte_range, 0..6);
+    assert_eq!(head.lines[0].kind, DiffLineKind::Delete);
+    assert_eq!(head.lines[0].text, "X\n");
+    assert_eq!((tail.old_start_line, tail.new_start_line), (Some(599), Some(598)));
+    assert_eq!(tail.old_byte_range, 1196..1202);
+    assert_eq!(tail.new_byte_range, 1194..1202);
+    let last = tail.lines.last().unwrap();
+    assert_eq!(last.kind, DiffLineKind::Insert);
+    assert_eq!(last.text, "X\n");
+}
+
+#[test]
 fn large_contiguous_and_common_heavy_source_diff_preserves_semantics_and_determinism() {
     let cfg = ChunkConfig {
         inline_threshold: 0,
@@ -1056,7 +1091,7 @@ fn large_contiguous_and_common_heavy_source_diff_preserves_semantics_and_determi
     };
 
     // Build a document with an unchanged prefix chunk, a large changed middle chunk
-    // (~1,600 lines including repeated braces/blank lines that exercise histogram anchoring
+    // (2,100 lines including repeated braces that exercise common-line alignment
     // plus accented Latin / CJK / emoji inline diffs), and an unchanged suffix chunk.
     let prefix = format!("// unchanged prefix\n{}\n\n", "fn keep_before() {}\n".repeat(40));
     let suffix = format!("// unchanged suffix\n{}\n", "fn keep_after() {}\n".repeat(40));
