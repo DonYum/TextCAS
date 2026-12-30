@@ -17,7 +17,12 @@ SHOW server_version;
 CREATE ROLE bench LOGIN;
 GRANT SELECT, INSERT, DELETE ON textcas_chunks, textcas_manifests TO bench;
 SQL
-timeout 20m python3 benches/measure.py storage
+if [[ ${1:-} == compare ]]; then
+    shift
+    timeout 60m python3 benches/compare.py "$@"
+else
+    timeout 20m python3 benches/measure.py storage
+fi
 deadlocks=$(psql "$admin" -XAt -v ON_ERROR_STOP=1 -c "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()")
 echo "PostgreSQL deadlocks=$deadlocks"
 test "$deadlocks" = 0
