@@ -2,7 +2,7 @@
 
 **TextCAS** (*Text Content-Addressed Store*) is a reusable, storage-agnostic text versioning and diff engine built around **structured manifests, inline short segments, tenant-scoped content-addressed chunks, and two-stage diffing**.
 
-> Status: **v0.1 Implemented** — Rust Cargo Workspace (`spec/` + `textcas-core` + `textcas-store` + `textcas-cli`, MSRV `1.75`).
+> Status: **v0.1 Implemented** — Rust Cargo Workspace (`spec/` + `textcas-core` + `textcas-store` + `textcas-cli` + `textcas-wasm`, MSRV `1.75`) + Official Go Adapter (`adapters/go/`).
 
 ## Core Idea
 
@@ -144,10 +144,18 @@ TextCAS/
 ├── crates/
 │   ├── textcas-core/              # Pure sync, zero-I/O Sans-I/O core (chunker/manifest/verify/diff)
 │   ├── textcas-store/             # Async ManifestStore/ChunkStore traits + memory/sqlite/fs + optional postgres
-│   └── textcas-cli/               # Single-binary `textcas` CLI
+│   ├── textcas-cli/               # Single-binary `textcas` CLI
+│   └── textcas-wasm/              # Pure sync WebAssembly / TypeScript bindings & Vitest golden tests
+├── adapters/
+│   └── go/                        # Zero-CGO official Go core + pgx.Tx / *sql.Tx PostgreSQL adapter
 └── docs/
     └── design-discussion.md       # Architecture rationale, tech stack selection, and aligned v0.1 boundaries
 ```
+
+## Multi-Language Bindings & Adapters
+
+- **WebAssembly / TypeScript (`crates/textcas-wasm`)**: Pure synchronous `wasm-bindgen` bindings exposing `chunkText`, `planDiff`, `executeDiff`, `planDiffAgainstText`, `executeDiffAgainstText`, `reconstructText`, `verifyManifest`, `formatUnifiedDiff`, `requiredChunkHashes`, and `hashText` with full `.d.ts` declarations and zero `tokio` / OS I/O dependencies. See [`crates/textcas-wasm/README.md`](crates/textcas-wasm/README.md).
+- **Official Go Adapter (`adapters/go/`)**: Standalone zero-CGO Go module with a pure-stdlib core (`textcas`), driver-agnostic PostgreSQL protocol (`pgstore`), `*sql.Tx` adapter (`sqlstore`), and `pgx/v5` transaction adapter (`pgxstore`) for atomic writes inside caller-owned transactions. See [`adapters/go/README.md`](adapters/go/README.md).
 
 ## Development & Testing
 
@@ -155,6 +163,8 @@ Build and test the full workspace (compatible with Rust `1.75+`):
 
 ```bash
 cargo test --workspace --all-targets
+(cd crates/textcas-wasm && npm ci && npm run verify)
+(cd adapters/go && go test -race ./...)
 ```
 
-For the optional PostgreSQL backend and Python round-trip test, see [the setup guide](spec/README.md#8-postgresql-and-cross-language-tests).
+For the optional PostgreSQL backend and cross-language round-trip suites (Python + Go `pgx.Tx` / `*sql.Tx` ↔ Rust `textcas-cli`), run `./scripts/test-postgres.sh` and `./scripts/test-go-postgres.sh` (or see [the setup guide](spec/README.md#8-postgresql-and-cross-language-tests)).
