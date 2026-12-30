@@ -171,12 +171,12 @@ describe("spec/vectors/v1-golden-vectors.json", () => {
     }
   });
 
-  it("rejects reserved_tree_vector cleanly in v0.1", () => {
+  it("handles reserved_tree_vector requiring payload only for reconstruction", () => {
     const manifest = golden.reserved_tree_vector.manifest;
-    expectTextCasError(() => reconstructText(manifest, {}), "unsupported_entry_type");
-    expectTextCasError(() => verifyManifest(manifest, {}), "unsupported_entry_type");
-    expectTextCasError(() => planDiff(manifest, manifest), "unsupported_entry_type");
-    expectTextCasError(() => requiredChunkHashes(manifest), "unsupported_entry_type");
+    expect(requiredChunkHashes(manifest)).toHaveLength(1);
+    expectTextCasError(() => reconstructText(manifest, {}), "missing_chunk");
+    expectTextCasError(() => verifyManifest(manifest, {}), "missing_chunk");
+    expect(planDiff(manifest, manifest).required_hashes).toEqual([]);
   });
 
   it("rejects all invalid_vectors with structured error codes", () => {
