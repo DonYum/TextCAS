@@ -152,7 +152,7 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
         .into_iter()
         .map(|(digest, (hash, bytes))| (digest, ChunkPayload { hash, bytes }))
         .collect();
-    sorted_chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    sorted_chunks.sort_unstable_by_key(|a| a.0);
     let chunks = sorted_chunks.into_iter().map(|(_, p)| p).collect();
 
     ChunkedDocument {
