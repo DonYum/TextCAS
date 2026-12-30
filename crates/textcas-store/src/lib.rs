@@ -1,6 +1,11 @@
 //! Async storage abstractions (`ManifestStore`, `ChunkStore`), pluggable backends
 //! (`memory`, `fs`, `sqlite`), and the high-level [`TextCas`] service.
 
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(feature = "postgres")]
+pub use postgres::PostgresStore;
+
 pub mod error;
 pub mod service;
 pub mod time;

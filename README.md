@@ -23,10 +23,11 @@ TextCAS/
 │   ├── README.md
 │   ├── manifest.schema.json
 │   ├── chunk.schema.json
-│   └── vectors/v1-golden-vectors.json
+│   ├── postgres.sql
+│   └── vectors/                    # Golden and interoperability fixtures
 ├── crates/
 │   ├── textcas-core/              # Pure sync, zero-I/O Sans-I/O core (chunker/manifest/verify/diff)
-│   ├── textcas-store/             # Async ManifestStore/ChunkStore traits + memory/sqlite/fs backends
+│   ├── textcas-store/             # Async ManifestStore/ChunkStore traits + memory/sqlite/fs + optional postgres
 │   └── textcas-cli/               # Single-binary `textcas` CLI
 └── docs/
     └── design-discussion.md       # Architecture rationale, tech stack selection, and aligned v0.1 boundaries
@@ -39,6 +40,8 @@ Build and test the full workspace (compatible with Rust `1.75+`):
 ```bash
 cargo test --workspace --all-targets
 ```
+
+For the optional PostgreSQL backend and Python round-trip test, see [the setup guide](spec/README.md#8-postgresql-and-cross-language-tests).
 
 Run the CLI (`--backend sqlite` or `--backend fs`):
 

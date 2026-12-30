@@ -123,3 +123,59 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
 - `1`: general error (I/O, validation, corruption, not found, etc.).
 - `2`: CLI argument / usage parse error.
 - `3`: optimistic concurrency version conflict (`VersionConflict`). With `--json`, structured conflict JSON (`error = "version_conflict"`, `code = 3`, `scope_id`, `doc_id`, `expected`, `actual`, `message`) is written to `stderr`.
+
+## 8. PostgreSQL and cross-language tests
+
+Run `scripts/test-postgres.sh` from the repository with Docker, psql, pg_isready,
+Python 3 and Rust installed. It builds with `--features postgres`, starts a
+disposable PostgreSQL 17 database on a random loopback port, installs
+[postgres.sql](postgres.sql), runs all workspace tests including the normally
+ignored database tests, runs both directions of the Python comparison and
+removes the container on exit. The tampering tests need the disposable admin
+connection. Run the standalone comparison only on a test database, as it adds
+new immutable records under separate, fresh scopes for each direction on every run.
+
+For an existing UTF-8 database, have the owner install the schema once. Use
+a trusted search path and grant the application schema USAGE and only SELECT
+and INSERT on the two tables. Scope checks are enforced by the application.
+Authenticate callers before choosing their scope. Direct SQL clients with
+table privileges can access all tenants.
+
+```sh
+psql "$ADMIN_URL" -X -v ON_ERROR_STOP=1 -f spec/postgres.sql
+cargo build --locked -p textcas-cli --features postgres
+export TEXTCAS_TEST_PG=postgres://textcas_app@127.0.0.1:5432/textcas
+target/debug/textcas --backend postgres --store "$TEXTCAS_TEST_PG" --scope team save doc --expected-version 0 --text '你好🌏'
+target/debug/textcas --backend postgres --store "$TEXTCAS_TEST_PG" --scope team restore doc 1 --expected-version 1
+python3 scripts/interop.py target/debug/textcas
+```
+
+The CLI and `PostgresStore::connect` use a plaintext connection for localhost
+or a trusted tunnel. Rust applications can use `PostgresStore::from_pool`
+with a TLS-configured deadpool-postgres pool. Use the same store for both
+traits with `TextCas::new(store.clone(), store)`. Pass `SaveOptions {
+expected_version: Some(n), ..Default::default() }` for a conditional save or
+restore. Omit the option for unconditional append. Zero requires a new
+document. Conflicts return CLI exit code 3.
+
+For a compatible writer in Go or Python, open a READ COMMITTED transaction.
+Take the advisory lock shown in the SQL file. Read the latest version in a
+separate statement under that lock, treating absence as zero. Roll back on
+a mismatch. Allocate latest + 1, use a null parent for v1 and latest otherwise.
+Insert chunks in ascending ASCII hash order with ON CONFLICT DO NOTHING.
+Read conflicts in a fresh statement within the same transaction and verify
+UTF-8, byte length and SHA-256. Always include scope_id in lookups. Verify
+the complete document before inserting the Schema 1 JSONB manifest. Restore
+copies the verified source entries under the same lock. Commit both tables
+together. PostgreSQL versions are limited to positive signed bigint values.
+JSONB cannot represent U+0000 in strings, including inline text and metadata.
+
+[v1-interop.json](vectors/v1-interop.json) records the writer strategy and
+threshold, a complete v1 manifest, raw UTF-8 strings keyed by chunk hash,
+and the expected text. The CLI accepts `--strategy markdown` (default) and
+`--strategy paragraph` (blank lines) plus `--inline-threshold N`. Read
+`get` output as bytes without newline conversion. See
+[interop.py](../scripts/interop.py) for independent fixture insertion,
+reading the CLI's rows, and comparing bytes and hashes. Writers may choose
+different partitions for the same text. Compare entries only when reproducing
+the fixture's specific strategy and threshold.

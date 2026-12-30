@@ -1,0 +1,300 @@
+[
+  {
+    "name": "bytes-255",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏ab",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "bytes-255",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 255,
+      "content_hash": "33ec05403349d7361b401fabd9cf9a239e56069f7b781883c828e6635315e511",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏ab"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "bytes-256",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏abx",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "bytes-256",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 256,
+      "content_hash": "5da1381ec1201968aa66a839d14c94413e57a3de9f6e9ece860e8e9d548c6de9",
+      "entries": [
+        {
+          "type": "chunk",
+          "hash": "5da1381ec1201968aa66a839d14c94413e57a3de9f6e9ece860e8e9d548c6de9",
+          "size": 256
+        }
+      ]
+    },
+    "chunks": {
+      "5da1381ec1201968aa66a839d14c94413e57a3de9f6e9ece860e8e9d548c6de9": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏abx"
+    }
+  },
+  {
+    "name": "bytes-257",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏abxq",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "bytes-257",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 257,
+      "content_hash": "bbf61d807ef10bbd26725a46b90debaf5f793b9b107753da59f0fa7205009892",
+      "entries": [
+        {
+          "type": "chunk",
+          "hash": "bbf61d807ef10bbd26725a46b90debaf5f793b9b107753da59f0fa7205009892",
+          "size": 257
+        }
+      ]
+    },
+    "chunks": {
+      "bbf61d807ef10bbd26725a46b90debaf5f793b9b107753da59f0fa7205009892": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中🌏abxq"
+    }
+  },
+  {
+    "name": "crlf",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "甲\r\n乙\r\n",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "crlf",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 10,
+      "content_hash": "bc23c4ab943d2be204977654083ca2956184d5b2647e90e2c39183ae156230e4",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "甲\r\n乙\r\n"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "lf",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "甲\n乙\n",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "lf",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 8,
+      "content_hash": "3e397d9ac4394ac466fdcdb046d8c5bb9a3f4f4d178824cdd21b8491c1bcddeb",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "甲\n乙\n"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "cr",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "甲\r乙\r",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "cr",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 8,
+      "content_hash": "b350c523c0fa01fcd5ce653ad59d031acbecaca404d0fd83c5d661a44f638dea",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "甲\r乙\r"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "no-final-newline",
+    "strategy": "markdown",
+    "inline_threshold": 256,
+    "expected_text": "中文🌏\r\n换行\n末尾\r结束",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "no-final-newline",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 32,
+      "content_hash": "4ce7c2e08c0d16b61ab42e82722ea043868b6350dc0e8a41dfa5ad4d5d22c383",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "中文🌏\r\n换行\n末尾\r结束"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "semantic",
+    "strategy": "markdown",
+    "inline_threshold": 9,
+    "expected_text": "# 章🌏\n正文\r\n\r\n尾段",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "semantic",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 26,
+      "content_hash": "b49d1f3e3a556dbfc02ea937dff901717580f93aa98010f22bbde0b13b430ac9",
+      "entries": [
+        {
+          "type": "chunk",
+          "hash": "83696eeb489f64bd4d8896f3161a7bb7c760d71e3d904fea426179f992c608c2",
+          "size": 10
+        },
+        {
+          "type": "chunk",
+          "hash": "8c8200b4071c091615bab36e9ed42b3d41baa74a727e3b0f6c9de89d1c7a5ecf",
+          "size": 10
+        },
+        {
+          "type": "inline",
+          "text": "尾段"
+        }
+      ]
+    },
+    "chunks": {
+      "83696eeb489f64bd4d8896f3161a7bb7c760d71e3d904fea426179f992c608c2": "# 章🌏\n",
+      "8c8200b4071c091615bab36e9ed42b3d41baa74a727e3b0f6c9de89d1c7a5ecf": "正文\r\n\r\n"
+    }
+  },
+  {
+    "name": "paragraph",
+    "strategy": "paragraph",
+    "inline_threshold": 9,
+    "expected_text": "# 章🌏\n正文\r\n\r\n尾段",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "paragraph",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 26,
+      "content_hash": "b49d1f3e3a556dbfc02ea937dff901717580f93aa98010f22bbde0b13b430ac9",
+      "entries": [
+        {
+          "type": "chunk",
+          "hash": "92b8d76330382b8b2ac24cc26c9db2ded12a85d957bd0619c82d00d3c3aa0696",
+          "size": 20
+        },
+        {
+          "type": "inline",
+          "text": "尾段"
+        }
+      ]
+    },
+    "chunks": {
+      "92b8d76330382b8b2ac24cc26c9db2ded12a85d957bd0619c82d00d3c3aa0696": "# 章🌏\n正文\r\n\r\n"
+    }
+  },
+  {
+    "name": "paragraph-inline",
+    "strategy": "paragraph",
+    "inline_threshold": 256,
+    "expected_text": "# 章🌏\n正文\r\n\r\n尾段",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "paragraph-inline",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 26,
+      "content_hash": "b49d1f3e3a556dbfc02ea937dff901717580f93aa98010f22bbde0b13b430ac9",
+      "entries": [
+        {
+          "type": "inline",
+          "text": "# 章🌏\n正文\r\n\r\n"
+        },
+        {
+          "type": "inline",
+          "text": "尾段"
+        }
+      ]
+    },
+    "chunks": {}
+  },
+  {
+    "name": "all-chunks",
+    "strategy": "markdown",
+    "inline_threshold": 0,
+    "expected_text": "# 章🌏\n正文\r\n\r\n尾段",
+    "manifest": {
+      "schema": 1,
+      "hash_alg": "sha256",
+      "scope_id": "互读🌏",
+      "doc_id": "all-chunks",
+      "version": 1,
+      "created_at": "2026-12-30T09:00:00Z",
+      "total_bytes": 26,
+      "content_hash": "b49d1f3e3a556dbfc02ea937dff901717580f93aa98010f22bbde0b13b430ac9",
+      "entries": [
+        {
+          "type": "chunk",
+          "hash": "83696eeb489f64bd4d8896f3161a7bb7c760d71e3d904fea426179f992c608c2",
+          "size": 10
+        },
+        {
+          "type": "chunk",
+          "hash": "8c8200b4071c091615bab36e9ed42b3d41baa74a727e3b0f6c9de89d1c7a5ecf",
+          "size": 10
+        },
+        {
+          "type": "chunk",
+          "hash": "b4c8f14c2b6f8e3a4a8a11a3ca7cfd30636723817dfad419e95e44ea6227d9c6",
+          "size": 6
+        }
+      ]
+    },
+    "chunks": {
+      "83696eeb489f64bd4d8896f3161a7bb7c760d71e3d904fea426179f992c608c2": "# 章🌏\n",
+      "8c8200b4071c091615bab36e9ed42b3d41baa74a727e3b0f6c9de89d1c7a5ecf": "正文\r\n\r\n",
+      "b4c8f14c2b6f8e3a4a8a11a3ca7cfd30636723817dfad419e95e44ea6227d9c6": "尾段"
+    }
+  }
+]

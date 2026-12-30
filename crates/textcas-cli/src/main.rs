@@ -38,6 +38,14 @@ impl std::fmt::Display for CliError {
 enum BackendKind {
     Sqlite,
     Fs,
+    #[cfg(feature = "postgres")]
+    Postgres,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Strategy {
+    Markdown,
+    Paragraph,
 }
 
 #[derive(Debug, Parser)]
@@ -51,7 +59,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = BackendKind::Sqlite, global = true)]
     backend: BackendKind,
 
-    /// Path to the store (SQLite file for sqlite backend, root directory for fs backend)
+    /// Store location (SQLite file, filesystem directory or PostgreSQL URI)
     #[arg(long, global = true)]
     store: Option<PathBuf>,
 
@@ -62,6 +70,10 @@ struct Cli {
     /// Inline threshold in UTF-8 bytes for short segments
     #[arg(long, default_value_t = DEFAULT_INLINE_THRESHOLD, global = true)]
     inline_threshold: usize,
+
+    /// Segmentation policy used only when saving
+    #[arg(long, value_enum, default_value_t = Strategy::Markdown, global = true)]
+    strategy: Strategy,
 
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
@@ -144,15 +156,31 @@ async fn main() -> ExitCode {
     let store_path = cli.store.clone().unwrap_or_else(|| match cli.backend {
         BackendKind::Sqlite => PathBuf::from(".textcas.db"),
         BackendKind::Fs => PathBuf::from(".textcas"),
+        #[cfg(feature = "postgres")]
+        BackendKind::Postgres => PathBuf::new(),
     });
 
     let chunk_cfg = ChunkConfig {
         inline_threshold: cli.inline_threshold,
-        strategy: ChunkStrategy::MarkdownSemantic,
+        strategy: match cli.strategy {
+            Strategy::Markdown => ChunkStrategy::MarkdownSemantic,
+            Strategy::Paragraph => ChunkStrategy::BlankLineParagraph,
+        },
         hash_alg: HashAlg::Sha256,
     };
 
     let result = match cli.backend {
+        #[cfg(feature = "postgres")]
+        BackendKind::Postgres => match store_path.to_str().filter(|s| !s.is_empty()) {
+            Some(url) => match textcas_store::PostgresStore::connect(url).await {
+                Ok(store) => {
+                    let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
+                    dispatch(&cas, &cli).await
+                }
+                Err(e) => Err(CliError::Store(e)),
+            },
+            None => Err(CliError::Message("--backend postgres requires --store postgres://...".into())),
+        },
         BackendKind::Sqlite => match SqliteStore::open(&store_path) {
             Ok(store) => {
                 let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);

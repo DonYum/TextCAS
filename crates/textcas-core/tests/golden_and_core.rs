@@ -384,3 +384,41 @@ fn golden_invalid_vectors_identity_and_timestamp_validation() {
     assert!(validate_rfc3339_timestamp("2026-13-01T00:00:00Z").is_err());
     assert!(validate_rfc3339_timestamp("bad-date").is_err());
 }
+
+#[test]
+fn interop_vectors_match_writer_and_policy_independent_reader() {
+    #[derive(Deserialize)]
+    struct Case {
+        strategy: String,
+        inline_threshold: usize,
+        #[serde(flatten)]
+        vector: ReconstructVector,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../../spec/vectors/v1-interop.json")).unwrap();
+    for case in cases {
+        let v = case.vector;
+        let cfg = ChunkConfig {
+            inline_threshold: case.inline_threshold,
+            strategy: match case.strategy.as_str() {
+                "markdown" => ChunkStrategy::MarkdownSemantic,
+                "paragraph" => ChunkStrategy::BlankLineParagraph,
+                _ => panic!("unknown policy for {}", v.name),
+            },
+            ..Default::default()
+        };
+        let chunks = to_chunk_map(&v.chunks);
+        verify_manifest_integrity(&v.manifest, &chunks).unwrap();
+        assert_eq!(
+            reconstruct_text(&v.manifest, &chunks).unwrap(),
+            v.expected_text
+        );
+        let written = chunk_text(&v.expected_text, &cfg);
+        assert_eq!(written.entries, v.manifest.entries, "{}", v.name);
+        assert_eq!(written.content_hash, v.manifest.content_hash);
+        assert_eq!(written.chunks.len(), chunks.len());
+        for c in written.chunks {
+            assert_eq!(chunks[&c.hash], c.bytes);
+        }
+    }
+}
