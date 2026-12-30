@@ -11,7 +11,12 @@ fn config() -> ChunkConfig {
 }
 
 fn document() -> String {
-    (0..67).map(|i| format!("{i:04096}\n\n")).collect()
+    use std::fmt::Write;
+    let mut text = String::new();
+    for i in 0..67 {
+        write!(text, "{i:04096}\n\n").unwrap();
+    }
+    text
 }
 
 async fn exercise<S: ManifestStore + ChunkStore + Clone>(store: S) {
