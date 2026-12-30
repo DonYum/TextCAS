@@ -14,6 +14,7 @@ pub enum CliError {
     Store(StoreError),
     WorkspaceNotFound { searched_from: PathBuf },
     Config(String),
+    InvalidArguments(String),
     #[cfg_attr(feature = "postgres", allow(dead_code))]
     FeatureDisabled(String),
     Message(String),
@@ -35,6 +36,7 @@ impl std::fmt::Display for CliError {
                 searched_from.display()
             ),
             CliError::Config(m) => f.write_str(m),
+            CliError::InvalidArguments(m) => f.write_str(m),
             CliError::FeatureDisabled(m) => f.write_str(m),
             CliError::Message(m) => f.write_str(m),
         }
@@ -64,6 +66,9 @@ pub fn is_integrity_error(err: &CoreError) -> bool {
 impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self {
+            CliError::InvalidArguments(_) | CliError::Store(StoreError::InvalidArgument(_)) => {
+                EXIT_CODE_USAGE
+            }
             CliError::Store(StoreError::VersionConflict { .. }) => EXIT_CODE_VERSION_CONFLICT,
             CliError::Store(StoreError::DocumentNotFound { .. })
             | CliError::Store(StoreError::VersionNotFound { .. })
@@ -132,6 +137,13 @@ impl CliError {
             CliError::Store(StoreError::Core(core_err)) if is_integrity_error(core_err) => {
                 serde_json::json!({
                     "error": "integrity_error",
+                    "code": code,
+                    "message": msg,
+                })
+            }
+            CliError::InvalidArguments(_) | CliError::Store(StoreError::InvalidArgument(_)) => {
+                serde_json::json!({
+                    "error": "invalid_arguments",
                     "code": code,
                     "message": msg,
                 })

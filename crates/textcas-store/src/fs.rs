@@ -4,6 +4,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use textcas_core::{
@@ -12,9 +13,11 @@ use textcas_core::{
 };
 
 use crate::error::StoreError;
+use crate::time::system_time_to_unix_nanos;
 use crate::traits::{
-    normalize_chunks_for_write, AppendResult, ChunkStore, ChunkStoreStats, DocumentSummary,
-    ManifestDraft, ManifestStore,
+    normalize_chunks_for_write, AppendResult, ChunkMaintenance, ChunkStore, ChunkStoreStats,
+    DocumentSummary, ImportManifestOutcome, ManifestDraft, ManifestMaintenance, ManifestStore,
+    StoredChunkMeta,
 };
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -161,6 +164,7 @@ impl ChunkStore for FsStore {
 
             // First pass: verify any pre-existing chunks on disk before writing new ones.
             let mut to_write = Vec::new();
+            let mut reused_paths = Vec::new();
             for chunk in &payloads {
                 let target = this.chunk_path(&scope, &chunk.hash);
                 match fs::read(&target) {
@@ -171,11 +175,20 @@ impl ChunkStore for FsStore {
                             chunk.bytes.len() as u64,
                             &crate::codec::decode(&chunk.hash, existing)?,
                         )?;
+                        reused_paths.push(target);
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         to_write.push((chunk, target));
                     }
                     Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+
+            // Refresh mtime on verified reused chunks so concurrent GC respects min_age.
+            let now = SystemTime::now();
+            for path in reused_paths {
+                if let Ok(file) = OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(now);
                 }
             }
 
@@ -194,6 +207,9 @@ impl ChunkStore for FsStore {
                         chunk.bytes.len() as u64,
                         &crate::codec::decode(&chunk.hash, existing)?,
                     )?;
+                    if let Ok(file) = OpenOptions::new().write(true).open(&target) {
+                        let _ = file.set_modified(SystemTime::now());
+                    }
                 }
             }
             Ok(inserted)
@@ -568,6 +584,402 @@ impl ManifestStore for FsStore {
             }
             docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
             Ok(docs)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[async_trait]
+impl ManifestMaintenance for FsStore {
+    async fn delete_document_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let doc_dir = this.doc_dir(&scope, &doc);
+            let versions = scan_doc_versions(&doc_dir)?;
+            if versions.is_empty() {
+                return Ok(0);
+            }
+            let count = versions.len() as u64;
+            match fs::remove_dir_all(&doc_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            Ok(count)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_scope_manifests(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let scope_dir = this.scope_dir(&scope);
+            let docs_dir = scope_dir.join("docs");
+            if !docs_dir.exists() {
+                return Ok((0, 0));
+            }
+            let mut deleted_docs = 0u64;
+            let mut deleted_versions = 0u64;
+            for entry in fs::read_dir(&docs_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let versions = scan_doc_versions(&entry.path())?;
+                if !versions.is_empty() {
+                    deleted_docs += 1;
+                    deleted_versions += versions.len() as u64;
+                }
+            }
+            match fs::remove_dir_all(&docs_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            let _ = fs::remove_dir(&scope_dir);
+            Ok((deleted_docs, deleted_versions))
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_manifest_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        versions: &[u64],
+    ) -> Result<u64, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        if versions.is_empty() {
+            return Ok(0);
+        }
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        let versions = versions.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let doc_dir = this.doc_dir(&scope, &doc);
+            let mut deleted = 0u64;
+            for v in versions {
+                let path = this.manifest_path(&scope, &doc, v);
+                match fs::remove_file(&path) {
+                    Ok(()) => deleted += 1,
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+            if doc_dir.exists() && scan_doc_versions(&doc_dir)?.is_empty() {
+                let _ = fs::remove_dir_all(&doc_dir);
+            }
+            Ok(deleted)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_scope_manifests(&self, scope_id: &str) -> Result<Vec<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let docs_dir = this.scope_dir(&scope).join("docs");
+            if !docs_dir.exists() {
+                return Ok(Vec::new());
+            }
+            let mut manifests = Vec::new();
+            for entry in fs::read_dir(&docs_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                let doc_path = entry.path();
+                let versions = scan_doc_versions(&doc_path)?;
+                for v in versions {
+                    let manifest_file = doc_path.join(format!("v{:010}.json", v));
+                    let bytes = fs::read(&manifest_file)?;
+                    let manifest = decode_stored_manifest(&bytes, &manifest_file)?;
+                    manifest.validate_structure()?;
+                    if manifest.scope_id != scope {
+                        return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                            field: "scope_id",
+                            expected: scope.clone(),
+                            actual: manifest.scope_id,
+                        }));
+                    }
+                    if manifest.version != v {
+                        return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                            field: "version",
+                            expected: v.to_string(),
+                            actual: manifest.version.to_string(),
+                        }));
+                    }
+                    let expected_dir = hash_str(HashAlg::Sha256, &manifest.doc_id);
+                    if expected_dir.as_str() != dir_name {
+                        return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                            field: "doc_id",
+                            expected: dir_name,
+                            actual: expected_dir.as_str().to_string(),
+                        }));
+                    }
+                    manifests.push(manifest);
+                }
+            }
+            manifests
+                .sort_by(|a, b| a.doc_id.cmp(&b.doc_id).then_with(|| a.version.cmp(&b.version)));
+            Ok(manifests)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_doc_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let doc_dir = this.doc_dir(&scope, &doc);
+            let versions = scan_doc_versions(&doc_dir)?;
+            let mut manifests = Vec::with_capacity(versions.len());
+            for v in versions {
+                let path = this.manifest_path(&scope, &doc, v);
+                let bytes = fs::read(&path)?;
+                let manifest = decode_stored_manifest(&bytes, &path)?;
+                manifest.validate_structure()?;
+                manifest.validate_identity(&scope, &doc, Some(v))?;
+                manifests.push(manifest);
+            }
+            Ok(manifests)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn put_manifest_exact(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<ImportManifestOutcome, StoreError> {
+        manifest.validate_structure()?;
+        let this = self.clone();
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let target = this.manifest_path(&manifest.scope_id, &manifest.doc_id, manifest.version);
+            if target.exists() {
+                let bytes = fs::read(&target)?;
+                let existing = decode_stored_manifest(&bytes, &target)?;
+                existing.validate_structure()?;
+                existing.validate_identity(
+                    &manifest.scope_id,
+                    &manifest.doc_id,
+                    Some(manifest.version),
+                )?;
+                if existing == manifest {
+                    return Ok(ImportManifestOutcome::SkippedIdentical);
+                }
+                return Err(StoreError::Integrity(format!(
+                    "import conflict: {}/{} v{} already exists with different content or metadata",
+                    manifest.scope_id, manifest.doc_id, manifest.version
+                )));
+            }
+
+            let doc_dir = this.doc_dir(&manifest.scope_id, &manifest.doc_id);
+            fs::create_dir_all(doc_dir)?;
+            let payload = serde_json::to_vec_pretty(&manifest)?;
+            if atomic_create_immutable(&target, &payload)? {
+                return Ok(ImportManifestOutcome::Inserted);
+            }
+
+            // Concurrent process created the target file; verify equality.
+            let bytes = fs::read(&target)?;
+            let existing = decode_stored_manifest(&bytes, &target)?;
+            if existing == manifest {
+                Ok(ImportManifestOutcome::SkippedIdentical)
+            } else {
+                Err(StoreError::Integrity(format!(
+                    "import conflict: {}/{} v{} already exists with different content or metadata",
+                    manifest.scope_id, manifest.doc_id, manifest.version
+                )))
+            }
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[async_trait]
+impl ChunkMaintenance for FsStore {
+    async fn list_scope_chunks(&self, scope_id: &str) -> Result<Vec<StoredChunkMeta>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let chunks_dir = self.scope_dir(scope_id).join("chunks");
+        tokio::task::spawn_blocking(move || {
+            if !chunks_dir.exists() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for prefix_entry in fs::read_dir(&chunks_dir)? {
+                let prefix_entry = prefix_entry?;
+                if !prefix_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                for chunk_entry in fs::read_dir(prefix_entry.path())? {
+                    let chunk_entry = chunk_entry?;
+                    if !chunk_entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    let Some(name) = chunk_entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let hash = ChunkHash::parse(name)?;
+                    let meta = chunk_entry.metadata()?;
+                    let modified = meta.modified()?;
+                    out.push(StoredChunkMeta {
+                        hash,
+                        size: meta.len(),
+                        created_at_unix: system_time_to_unix_nanos(modified),
+                    });
+                }
+            }
+            out.sort_by(|a, b| a.hash.cmp(&b.hash));
+            Ok(out)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        if hashes.is_empty() {
+            return Ok((0, 0));
+        }
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        let hashes = hashes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let mut deleted_chunks = 0u64;
+            let mut deleted_bytes = 0u64;
+            for hash in hashes {
+                let path = this.chunk_path(&scope, &hash);
+                let meta = match fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(StoreError::Io(e)),
+                };
+                if let Some(cutoff) = created_before_unix {
+                    let modified_unix = system_time_to_unix_nanos(meta.modified()?);
+                    if modified_unix > cutoff {
+                        continue;
+                    }
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        deleted_chunks += 1;
+                        deleted_bytes += meta.len();
+                        if let Some(parent) = path.parent() {
+                            let _ = fs::remove_dir(parent);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(StoreError::Io(e)),
+                }
+            }
+            Ok((deleted_chunks, deleted_bytes))
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .write_lock
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let scope_dir = this.scope_dir(&scope);
+            let chunks_dir = scope_dir.join("chunks");
+            if !chunks_dir.exists() {
+                let _ = fs::remove_dir(&scope_dir);
+                return Ok((0, 0));
+            }
+            let mut deleted_chunks = 0u64;
+            let mut deleted_bytes = 0u64;
+            for prefix_entry in fs::read_dir(&chunks_dir)? {
+                let prefix_entry = prefix_entry?;
+                if !prefix_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                for chunk_entry in fs::read_dir(prefix_entry.path())? {
+                    let chunk_entry = chunk_entry?;
+                    if !chunk_entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    if chunk_entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with('.'))
+                    {
+                        continue;
+                    }
+                    deleted_chunks += 1;
+                    deleted_bytes += chunk_entry.metadata()?.len();
+                }
+            }
+            match fs::remove_dir_all(&chunks_dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            let _ = fs::remove_dir(&scope_dir);
+            Ok((deleted_chunks, deleted_bytes))
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?

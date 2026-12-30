@@ -2,7 +2,10 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 use textcas_core::{format_unified_diff, DiffResult, Manifest, VerifyReport, VersionSummary};
-use textcas_store::{DocumentSummary, SaveResult, ScopeStats};
+use textcas_store::{
+    DeleteDocumentReport, DeleteScopeReport, DocumentSummary, ExportReport, GcReport, ImportReport,
+    PruneReport, SaveResult, ScopeStats,
+};
 
 use crate::config::{BackendKind, ColorChoice};
 
@@ -350,4 +353,102 @@ pub fn render_stats(stats: &ScopeStats, painter: &Painter) -> String {
         dedup_pct
     );
     out
+}
+
+pub fn render_delete_document(report: &DeleteDocumentReport, painter: &Painter) -> String {
+    format!(
+        "{} {}/{} ({} version(s) removed; run `textcas gc` to reclaim unreferenced chunks)\n",
+        painter.yellow("deleted"),
+        report.scope_id,
+        painter.bold(&report.doc_id),
+        report.deleted_versions,
+    )
+}
+
+pub fn render_delete_scope(report: &DeleteScopeReport, painter: &Painter) -> String {
+    format!(
+        "{} scope {} ({} documents, {} versions, {} chunks, {})\n",
+        painter.yellow("deleted"),
+        painter.bold(&report.scope_id),
+        report.deleted_documents,
+        report.deleted_versions,
+        report.deleted_chunks,
+        format_bytes(report.deleted_chunk_bytes),
+    )
+}
+
+pub fn render_prune(report: &PruneReport, painter: &Painter) -> String {
+    let verb = if report.dry_run {
+        painter.cyan("prune (dry-run)")
+    } else {
+        painter.green("pruned")
+    };
+    let target = match &report.doc_id {
+        Some(doc) => format!("{}/{}", report.scope_id, doc),
+        None => format!("scope '{}'", report.scope_id),
+    };
+    format!(
+        "{} {} (scanned_docs={}, pruned_docs={}, pruned_versions={}, retained_versions={})\n",
+        verb,
+        painter.bold(&target),
+        report.scanned_documents,
+        report.pruned_documents,
+        report.pruned_versions,
+        report.retained_versions,
+    )
+}
+
+pub fn render_gc(scope: &str, report: &GcReport, painter: &Painter) -> String {
+    let verb = if report.dry_run {
+        painter.cyan("gc (dry-run)")
+    } else {
+        painter.green("gc")
+    };
+    format!(
+        "{} scope {} (scanned_manifests={}, reachable_chunks={}, reclaimed_chunks={}, reclaimed_bytes={})\n",
+        verb,
+        painter.bold(scope),
+        report.scanned_manifests,
+        report.reachable_chunks,
+        report.reclaimed_chunks,
+        format_bytes(report.reclaimed_bytes),
+    )
+}
+
+pub fn render_export(report: &ExportReport, output_path: &str, painter: &Painter) -> String {
+    let short_hash = &report.archive_hash.as_str()[..12];
+    let target = match &report.doc_id {
+        Some(doc) => format!("{}/{}", report.scope_id, doc),
+        None => format!("scope '{}'", report.scope_id),
+    };
+    format!(
+        "{} {} -> {} (documents={}, manifests={}, chunks={}, chunk_bytes={}, archive_hash={})\n",
+        painter.green("exported"),
+        painter.bold(&target),
+        output_path,
+        report.documents,
+        report.manifests,
+        report.chunks,
+        format_bytes(report.chunk_bytes),
+        painter.dim(short_hash),
+    )
+}
+
+pub fn render_import(report: &ImportReport, painter: &Painter) -> String {
+    let scope_desc = if report.source_scope_id == report.target_scope_id {
+        report.target_scope_id.clone()
+    } else {
+        format!("{} -> {}", report.source_scope_id, report.target_scope_id)
+    };
+    format!(
+        "{} {} (documents={}, manifests_inserted={}, manifests_skipped={}, chunks_verified={}, chunks_written={}, chunks_reused={})\n",
+        painter.green("imported"),
+        painter.bold(&scope_desc),
+        report.documents_imported,
+        report.manifests_inserted,
+        report.manifests_skipped,
+        report.chunks_verified,
+        report.chunks_written,
+        report.chunks_reused,
+    )
 }

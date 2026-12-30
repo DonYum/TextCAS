@@ -49,6 +49,9 @@ pub enum StoreError {
     #[error("integrity error: {0}")]
     Integrity(String),
 
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
     #[error("internal store error: {0}")]
     Internal(String),
 }

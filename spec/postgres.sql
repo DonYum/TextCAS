@@ -1,5 +1,6 @@
--- Install once as the schema owner in a UTF8 database. The application needs
--- USAGE on the schema and SELECT, INSERT on both tables. Do not grant UPDATE.
+-- Install once as the schema owner in a UTF8 database (safe to re-run to upgrade v0.1 schemas).
+-- The application needs USAGE on the schema and SELECT, INSERT, DELETE on both tables.
+-- Do not grant UPDATE (chunk bodies and published manifests remain immutable).
 -- PostgreSQL text already excludes NUL. C collation preserves exact identities.
 BEGIN;
 DO $$
@@ -14,8 +15,13 @@ CREATE TABLE IF NOT EXISTS textcas_chunks (
     hash text COLLATE "C" NOT NULL CHECK (hash ~ '^[0-9a-f]{64}$'),
     size bigint NOT NULL CHECK (size >= 0),
     body bytea NOT NULL CHECK (octet_length(body) = size),
+    created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (scope_id, hash)
 );
+
+-- Idempotent upgrade for v0.1 installations that predate created_at.
+ALTER TABLE textcas_chunks
+    ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
 
 -- All writers take this transaction lock BEFORE reading latest in a separate
 -- READ COMMITTED statement. Then check expected_version and insert chunks
@@ -32,10 +38,6 @@ CREATE TABLE IF NOT EXISTS textcas_manifests (
     CHECK ((version = 1 AND parent_version IS NULL) OR
            (version > 1 AND parent_version IS NOT NULL AND parent_version = version - 1)),
     CHECK (restored_from IS NULL OR restored_from BETWEEN 1 AND version - 1),
-    FOREIGN KEY (scope_id, doc_id, parent_version)
-        REFERENCES textcas_manifests (scope_id, doc_id, version),
-    FOREIGN KEY (scope_id, doc_id, restored_from)
-        REFERENCES textcas_manifests (scope_id, doc_id, version),
     CHECK (manifest @> jsonb_build_object('schema', 1, 'hash_alg', 'sha256',
             'scope_id', scope_id, 'doc_id', doc_id, 'version', version)),
     CHECK (COALESCE(manifest->'parent_version', 'null'::jsonb)
@@ -44,4 +46,21 @@ CREATE TABLE IF NOT EXISTS textcas_manifests (
            = COALESCE(to_jsonb(restored_from), 'null'::jsonb)),
     CHECK (((manifest->>'content_hash') COLLATE "C" ~ '^[0-9a-f]{64}$') IS TRUE)
 );
+
+-- Idempotent upgrade for v0.1 installations: drop legacy self-referencing foreign keys on
+-- parent_version / restored_from so older versions can be pruned without mutating surviving manifests.
+DO $$
+DECLARE
+    fk RECORD;
+BEGIN
+    FOR fk IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'textcas_manifests'::regclass
+          AND contype = 'f'
+          AND confrelid = 'textcas_manifests'::regclass
+    LOOP
+        EXECUTE format('ALTER TABLE textcas_manifests DROP CONSTRAINT IF EXISTS %I', fk.conname);
+    END LOOP;
+END $$;
 COMMIT;

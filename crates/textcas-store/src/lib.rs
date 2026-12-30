@@ -6,6 +6,7 @@ pub mod postgres;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStore;
 
+pub mod archive;
 pub mod error;
 pub mod service;
 pub mod time;
@@ -18,11 +19,17 @@ pub mod memory;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 
+pub use archive::{
+    ExportOptions, ExportReport, ImportOptions, ImportReport, ARCHIVE_FORMAT,
+    ARCHIVE_SCHEMA_VERSION,
+};
 pub use error::StoreError;
 pub use service::{GetResult, SaveOptions, SaveResult, TextCas};
 pub use traits::{
-    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ChunkStoreStats,
-    DocumentSummary, ManifestDraft, ManifestStore, ScopeStats,
+    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkMaintenance, ChunkStore,
+    ChunkStoreStats, DeleteDocumentReport, DeleteScopeReport, DocumentSummary, GcOptions, GcReport,
+    ImportManifestOutcome, MaintenanceStore, ManifestDraft, ManifestMaintenance, ManifestStore,
+    PrunePolicy, PruneReport, ScopeStats, StoredChunkMeta,
 };
 
 #[cfg(feature = "fs")]

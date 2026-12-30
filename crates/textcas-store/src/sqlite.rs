@@ -12,10 +12,11 @@ use textcas_core::{
 };
 
 use crate::error::StoreError;
-use crate::time::utc_now_rfc3339;
+use crate::time::{parse_rfc3339_to_unix_nanos, utc_now_rfc3339_nanos};
 use crate::traits::{
-    normalize_chunks_for_write, AppendResult, ChunkStore, ChunkStoreStats, DocumentSummary,
-    ManifestDraft, ManifestStore,
+    normalize_chunks_for_write, AppendResult, ChunkMaintenance, ChunkStore, ChunkStoreStats,
+    DocumentSummary, ImportManifestOutcome, ManifestDraft, ManifestMaintenance, ManifestStore,
+    StoredChunkMeta,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -260,7 +261,7 @@ impl ChunkStore for SqliteStore {
                 let tx = guard
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sqlite_tx_err)?;
-                let now = utc_now_rfc3339();
+                let now = utc_now_rfc3339_nanos();
                 let mut inserted = 0usize;
                 {
                     let mut insert_stmt = tx
@@ -272,6 +273,11 @@ impl ChunkStore for SqliteStore {
                     let mut select_stmt = tx
                         .prepare_cached(
                             "SELECT size, data FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    let mut touch_stmt = tx
+                        .prepare_cached(
+                            "UPDATE chunks SET created_at = ?3 WHERE scope_id = ?1 AND hash = ?2",
                         )
                         .map_err(map_sqlite_tx_err)?;
                     for chunk in &payloads {
@@ -308,6 +314,10 @@ impl ChunkStore for SqliteStore {
                                 expected_size,
                                 &crate::codec::decode(&chunk.hash, stored_data)?,
                             )?;
+                            // Refresh timestamp on verified reuse so concurrent GC respects min_age.
+                            touch_stmt
+                                .execute(params![&scope, chunk.hash.as_str(), &now])
+                                .map_err(map_sqlite_tx_err)?;
                         } else {
                             inserted += changed;
                         }
@@ -762,6 +772,419 @@ impl ManifestStore for SqliteStore {
                     });
                 }
                 Ok(docs)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[async_trait]
+impl ManifestMaintenance for SqliteStore {
+    async fn delete_document_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM manifests WHERE scope_id = ?1 AND doc_id = ?2",
+                        params![&scope, &doc],
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok(deleted as u64)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_scope_manifests(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let (docs, versions): (i64, i64) = tx
+                    .query_row(
+                        "SELECT COUNT(DISTINCT doc_id), COUNT(*) FROM manifests WHERE scope_id = ?1",
+                        params![&scope],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                tx.execute("DELETE FROM manifests WHERE scope_id = ?1", params![&scope])
+                    .map_err(map_sqlite_tx_err)?;
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok((docs.max(0) as u64, versions.max(0) as u64))
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_manifest_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        versions: &[u64],
+    ) -> Result<u64, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        if versions.is_empty() {
+            return Ok(0);
+        }
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        let versions = versions.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let mut total_deleted = 0u64;
+                for batch in versions.chunks(500) {
+                    let placeholders: Vec<String> =
+                        (0..batch.len()).map(|i| format!("?{}", i + 3)).collect();
+                    let sql = format!(
+                        "DELETE FROM manifests WHERE scope_id = ?1 AND doc_id = ?2 AND version IN ({})",
+                        placeholders.join(", ")
+                    );
+                    let ver_i64: Vec<i64> = batch.iter().map(|&v| v as i64).collect();
+                    let mut refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(batch.len() + 2);
+                    refs.push(&scope);
+                    refs.push(&doc);
+                    for v in &ver_i64 {
+                        refs.push(v);
+                    }
+                    let deleted = tx.execute(&sql, refs.as_slice()).map_err(map_sqlite_tx_err)?;
+                    total_deleted += deleted as u64;
+                }
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok(total_deleted)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_scope_manifests(&self, scope_id: &str) -> Result<Vec<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT doc_id, version, manifest_json FROM manifests \
+                         WHERE scope_id = ?1 ORDER BY doc_id ASC, version ASC",
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                let rows = stmt
+                    .query_map(params![&scope], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(map_sqlite_tx_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (doc_id, row_ver, raw) = row.map_err(map_sqlite_tx_err)?;
+                    if row_ver < 1 {
+                        return Err(TxAttemptError::Fatal(StoreError::from(
+                            CoreError::InvalidVersion(0),
+                        )));
+                    }
+                    let ver = row_ver as u64;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc_id, ver)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc_id, Some(ver))?;
+                    out.push(manifest);
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_doc_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<Manifest>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        let doc = doc_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT version, manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 ORDER BY version ASC",
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                let rows = stmt
+                    .query_map(params![&scope, &doc], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(map_sqlite_tx_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (row_ver, raw) = row.map_err(map_sqlite_tx_err)?;
+                    if row_ver < 1 {
+                        return Err(TxAttemptError::Fatal(StoreError::from(
+                            CoreError::InvalidVersion(0),
+                        )));
+                    }
+                    let ver = row_ver as u64;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc, ver)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc, Some(ver))?;
+                    out.push(manifest);
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn put_manifest_exact(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<ImportManifestOutcome, StoreError> {
+        manifest.validate_structure()?;
+        let conn = Arc::clone(&self.conn);
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let existing_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 AND version = ?3",
+                        params![&manifest.scope_id, &manifest.doc_id, manifest.version as i64],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_tx_err)?;
+                if let Some(raw) = existing_raw {
+                    let existing = decode_stored_manifest(
+                        &raw,
+                        &manifest.scope_id,
+                        &manifest.doc_id,
+                        manifest.version,
+                    )?;
+                    if existing == manifest {
+                        return Ok(ImportManifestOutcome::SkippedIdentical);
+                    }
+                    return Err(TxAttemptError::Fatal(StoreError::Integrity(format!(
+                        "import conflict: {}/{} v{} already exists with different content or metadata",
+                        manifest.scope_id, manifest.doc_id, manifest.version
+                    ))));
+                }
+                let json = serde_json::to_string(&manifest)?;
+                tx.execute(
+                    "INSERT INTO manifests \
+                     (scope_id, doc_id, version, parent_version, restored_from, created_at, \
+                      author, message, total_bytes, content_hash, manifest_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        &manifest.scope_id,
+                        &manifest.doc_id,
+                        manifest.version as i64,
+                        manifest.parent_version.map(|v| v as i64),
+                        manifest.restored_from.map(|v| v as i64),
+                        &manifest.created_at,
+                        &manifest.author,
+                        &manifest.message,
+                        manifest.total_bytes as i64,
+                        manifest.content_hash.as_str(),
+                        &json,
+                    ],
+                )
+                .map_err(map_sqlite_tx_err)?;
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok(ImportManifestOutcome::Inserted)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[async_trait]
+impl ChunkMaintenance for SqliteStore {
+    async fn list_scope_chunks(&self, scope_id: &str) -> Result<Vec<StoredChunkMeta>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT hash, size, created_at FROM chunks \
+                         WHERE scope_id = ?1 ORDER BY hash ASC",
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                let rows = stmt
+                    .query_map(params![&scope], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(map_sqlite_tx_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (hash_str, size, created_at) = row.map_err(map_sqlite_tx_err)?;
+                    let hash = ChunkHash::parse(hash_str)?;
+                    let created_at_unix = parse_rfc3339_to_unix_nanos(&created_at)?;
+                    out.push(StoredChunkMeta {
+                        hash,
+                        size: size.max(0) as u64,
+                        created_at_unix,
+                    });
+                }
+                Ok(out)
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        if hashes.is_empty() {
+            return Ok((0, 0));
+        }
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        let hashes = hashes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let mut deleted_chunks = 0u64;
+                let mut deleted_bytes = 0u64;
+                {
+                    let mut select_stmt = tx
+                        .prepare_cached(
+                            "SELECT size, created_at FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    let mut delete_stmt = tx
+                        .prepare_cached(
+                            "DELETE FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    for hash in &hashes {
+                        let row: Option<(i64, String)> = select_stmt
+                            .query_row(params![&scope, hash.as_str()], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })
+                            .optional()
+                            .map_err(map_sqlite_tx_err)?;
+                        if let Some((size, created_at)) = row {
+                            if let Some(cutoff) = created_before_unix {
+                                let created_unix = parse_rfc3339_to_unix_nanos(&created_at)?;
+                                if created_unix > cutoff {
+                                    continue;
+                                }
+                            }
+                            let changed = delete_stmt
+                                .execute(params![&scope, hash.as_str()])
+                                .map_err(map_sqlite_tx_err)?;
+                            if changed > 0 {
+                                deleted_chunks += changed as u64;
+                                deleted_bytes += size.max(0) as u64;
+                            }
+                        }
+                    }
+                }
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok((deleted_chunks, deleted_bytes))
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let (count, bytes): (i64, i64) = tx
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM chunks WHERE scope_id = ?1",
+                        params![&scope],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                tx.execute("DELETE FROM chunks WHERE scope_id = ?1", params![&scope])
+                    .map_err(map_sqlite_tx_err)?;
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok((count.max(0) as u64, bytes.max(0) as u64))
             })
         })
         .await

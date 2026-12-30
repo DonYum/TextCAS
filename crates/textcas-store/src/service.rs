@@ -1,18 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{BufRead, Write};
 
 use serde::{Deserialize, Serialize};
 use textcas_core::{
     chunk_text, execute_diff_against_text, execute_diff_with_options, plan_diff,
-    plan_diff_against_text, reconstruct_text, tree::missing_chunks, validate_identifier,
-    validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig, ChunkHash, CoreError,
-    DiffOptions, DiffResult, Manifest, ManifestEntry, VerifyReport, VersionSummary,
+    plan_diff_against_text, reconstruct_text,
+    tree::{children as tree_children, missing_chunks},
+    validate_identifier, validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig,
+    ChunkHash, CoreError, DiffOptions, DiffResult, Manifest, ManifestEntry, VerifyReport,
+    VersionSummary,
 };
 
+use crate::archive::{
+    export_ndjson as archive_export_ndjson, import_ndjson as archive_import_ndjson, ExportOptions,
+    ExportReport, ImportOptions, ImportReport,
+};
 use crate::error::StoreError;
-use crate::time::utc_now_rfc3339;
+use crate::time::{
+    parse_rfc3339_to_unix_nanos, sub_duration, utc_now_rfc3339, utc_now_unix_nanos,
+};
 use crate::traits::{
-    normalize_chunks_for_write, ChunkStore, DocumentSummary, ManifestDraft, ManifestStore,
-    ScopeStats,
+    normalize_chunks_for_write, ChunkMaintenance, ChunkStore, DeleteDocumentReport,
+    DeleteScopeReport, DocumentSummary, GcOptions, GcReport, ManifestDraft, ManifestMaintenance,
+    ManifestStore, PrunePolicy, PruneReport, ScopeStats,
 };
 
 /// Optional audit metadata and concurrency controls supplied when saving or restoring a version.
@@ -478,8 +488,8 @@ where
         Ok(appended.manifest)
     }
 
-    /// Verify full structural, referential (`parent_version` / `restored_from`), and
-    /// cryptographic integrity of a stored version.
+    /// Verify full structural, referential (`parent_version` / `restored_from` within the
+    /// retained suffix), and cryptographic integrity of a stored version.
     pub async fn verify(
         &self,
         scope_id: &str,
@@ -487,7 +497,12 @@ where
         version: u64,
     ) -> Result<VerifyReport, StoreError> {
         let manifest = self.get_manifest(scope_id, doc_id, version).await?;
-        self.verify_manifest_references(scope_id, doc_id, &manifest)
+        let versions = self.list_versions(scope_id, doc_id).await?;
+        let min_retained = versions
+            .first()
+            .map(|s| s.version)
+            .unwrap_or(manifest.version);
+        self.verify_manifest_references(scope_id, doc_id, &manifest, min_retained)
             .await?;
         let chunks = self
             .resolve_chunks(scope_id, |map| missing_chunks(&manifest, map))
@@ -495,8 +510,9 @@ where
         Ok(verify_manifest_integrity(&manifest, &chunks)?)
     }
 
-    /// Verify version chain continuity (`1..=latest`), manifest references, and cryptographic
-    /// integrity for every version of `(scope_id, doc_id)`.
+    /// Verify version chain continuity (`min_retained..=latest`, zero interior gaps),
+    /// retained manifest references, and cryptographic integrity for every version of
+    /// `(scope_id, doc_id)`.
     pub async fn verify_document(
         &self,
         scope_id: &str,
@@ -509,8 +525,9 @@ where
                 doc_id: doc_id.to_string(),
             });
         }
+        let min_retained = versions[0].version;
         for (idx, summary) in versions.iter().enumerate() {
-            let expected = (idx as u64) + 1;
+            let expected = min_retained + (idx as u64);
             if summary.version != expected {
                 return Err(StoreError::Integrity(format!(
                     "missing version v{} in history of {}/{} (found v{})",
@@ -520,7 +537,13 @@ where
         }
         let mut reports = Vec::with_capacity(versions.len());
         for summary in versions {
-            reports.push(self.verify(scope_id, doc_id, summary.version).await?);
+            let manifest = self.get_manifest(scope_id, doc_id, summary.version).await?;
+            self.verify_manifest_references(scope_id, doc_id, &manifest, min_retained)
+                .await?;
+            let chunks = self
+                .resolve_chunks(scope_id, |map| missing_chunks(&manifest, map))
+                .await?;
+            reports.push(verify_manifest_integrity(&manifest, &chunks)?);
         }
         Ok(reports)
     }
@@ -540,13 +563,15 @@ where
         scope_id: &str,
         doc_id: &str,
         manifest: &Manifest,
+        min_retained: u64,
     ) -> Result<(), StoreError> {
         if let Some(pv) = manifest.parent_version {
-            if self
-                .manifests
-                .get_manifest(scope_id, doc_id, pv)
-                .await?
-                .is_none()
+            if pv >= min_retained
+                && self
+                    .manifests
+                    .get_manifest(scope_id, doc_id, pv)
+                    .await?
+                    .is_none()
             {
                 return Err(StoreError::Integrity(format!(
                     "dangling parent_version v{} referenced by {}/{} v{}",
@@ -555,11 +580,12 @@ where
             }
         }
         if let Some(rf) = manifest.restored_from {
-            if self
-                .manifests
-                .get_manifest(scope_id, doc_id, rf)
-                .await?
-                .is_none()
+            if rf >= min_retained
+                && self
+                    .manifests
+                    .get_manifest(scope_id, doc_id, rf)
+                    .await?
+                    .is_none()
             {
                 return Err(StoreError::Integrity(format!(
                     "dangling restored_from v{} referenced by {}/{} v{}",
@@ -610,5 +636,356 @@ where
             }
             bodies.extend(fetched);
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct TreeNodeEntries {
+    entries: Vec<ManifestEntry>,
+}
+
+struct ParsedPrunePolicy {
+    retain_latest_n: Option<usize>,
+    retain_after_unix: Option<(i64, u32)>,
+}
+
+fn validate_and_parse_prune_policy(policy: &PrunePolicy) -> Result<ParsedPrunePolicy, StoreError> {
+    if policy.retain_latest_n.is_none() && policy.retain_after.is_none() {
+        return Err(StoreError::InvalidArgument(
+            "prune policy requires at least one of retain_latest_n or retain_after".to_string(),
+        ));
+    }
+    let retain_after_unix = match policy.retain_after.as_deref() {
+        Some(ts) => Some(parse_rfc3339_to_unix_nanos(ts)?),
+        None => None,
+    };
+    Ok(ParsedPrunePolicy {
+        retain_latest_n: policy.retain_latest_n,
+        retain_after_unix,
+    })
+}
+
+fn select_versions_to_prune(
+    versions: &[VersionSummary],
+    retain_latest_n: Option<usize>,
+    retain_after_unix: Option<(i64, u32)>,
+) -> Result<Vec<u64>, StoreError> {
+    if versions.len() <= 1 {
+        return Ok(Vec::new());
+    }
+
+    // Always retain at least the latest version (keep-latest floor).
+    let mut keep_from_idx = versions.len() - 1;
+
+    if let Some(n) = retain_latest_n {
+        let effective_n = n.max(1);
+        let n_idx = versions.len().saturating_sub(effective_n);
+        keep_from_idx = keep_from_idx.min(n_idx);
+    }
+
+    if let Some(cutoff) = retain_after_unix {
+        for (idx, summary) in versions.iter().enumerate() {
+            let created_unix = parse_rfc3339_to_unix_nanos(&summary.created_at)?;
+            if created_unix >= cutoff {
+                keep_from_idx = keep_from_idx.min(idx);
+                break;
+            }
+        }
+    }
+
+    Ok(versions[..keep_from_idx].iter().map(|v| v.version).collect())
+}
+
+impl<M, C> TextCas<M, C>
+where
+    M: ManifestStore + ManifestMaintenance,
+    C: ChunkStore + ChunkMaintenance,
+{
+    /// Delete all version manifests for `(scope_id, doc_id)`.
+    ///
+    /// Referenced chunks are NOT deleted immediately because other documents in the same scope
+    /// may share them; run [`Self::gc`] to safely reclaim unreferenced chunks.
+    pub async fn delete_document(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<DeleteDocumentReport, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let deleted_versions = self
+            .manifests
+            .delete_document_manifests(scope_id, doc_id)
+            .await?;
+        if deleted_versions == 0 {
+            return Err(StoreError::DocumentNotFound {
+                scope_id: scope_id.to_string(),
+                doc_id: doc_id.to_string(),
+            });
+        }
+        Ok(DeleteDocumentReport {
+            scope_id: scope_id.to_string(),
+            doc_id: doc_id.to_string(),
+            deleted_versions,
+        })
+    }
+
+    /// Delete every document manifest and every chunk strictly within `scope_id`.
+    ///
+    /// Manifests are removed before chunks so an interrupted deletion never leaves a live
+    /// manifest pointing to missing chunks. Other scopes are never read or modified.
+    pub async fn delete_scope(&self, scope_id: &str) -> Result<DeleteScopeReport, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let (deleted_documents, deleted_versions) =
+            self.manifests.delete_scope_manifests(scope_id).await?;
+        let (deleted_chunks, deleted_chunk_bytes) =
+            self.chunks.delete_scope_chunks(scope_id).await?;
+        Ok(DeleteScopeReport {
+            scope_id: scope_id.to_string(),
+            deleted_documents,
+            deleted_versions,
+            deleted_chunks,
+            deleted_chunk_bytes,
+        })
+    }
+
+    /// Prune old versions of a single document `(scope_id, doc_id)` according to `policy`.
+    ///
+    /// Always keeps at least the latest version and uses union semantics when both
+    /// `retain_latest_n` and `retain_after` are specified.
+    pub async fn prune_document(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        policy: &PrunePolicy,
+    ) -> Result<PruneReport, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        validate_identifier("doc_id", doc_id)?;
+        let parsed = validate_and_parse_prune_policy(policy)?;
+
+        let versions = self.list_versions(scope_id, doc_id).await?;
+        if versions.is_empty() {
+            return Err(StoreError::DocumentNotFound {
+                scope_id: scope_id.to_string(),
+                doc_id: doc_id.to_string(),
+            });
+        }
+
+        let to_delete = select_versions_to_prune(
+            &versions,
+            parsed.retain_latest_n,
+            parsed.retain_after_unix,
+        )?;
+        let pruned_versions = if policy.dry_run || to_delete.is_empty() {
+            to_delete.len() as u64
+        } else {
+            self.manifests
+                .delete_manifest_versions(scope_id, doc_id, &to_delete)
+                .await?
+        };
+        let retained_versions = (versions.len() as u64).saturating_sub(pruned_versions);
+
+        Ok(PruneReport {
+            scope_id: scope_id.to_string(),
+            doc_id: Some(doc_id.to_string()),
+            scanned_documents: 1,
+            pruned_documents: u64::from(pruned_versions > 0),
+            pruned_versions,
+            retained_versions,
+            dry_run: policy.dry_run,
+        })
+    }
+
+    /// Prune old versions across every document strictly within `scope_id` according to `policy`.
+    pub async fn prune_scope(
+        &self,
+        scope_id: &str,
+        policy: &PrunePolicy,
+    ) -> Result<PruneReport, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let parsed = validate_and_parse_prune_policy(policy)?;
+
+        let docs = self.list_documents(scope_id).await?;
+        let mut pruned_documents = 0u64;
+        let mut pruned_versions = 0u64;
+        let mut retained_versions = 0u64;
+
+        for doc in &docs {
+            let versions = self.list_versions(scope_id, &doc.doc_id).await?;
+            let to_delete = select_versions_to_prune(
+                &versions,
+                parsed.retain_latest_n,
+                parsed.retain_after_unix,
+            )?;
+            let deleted = if policy.dry_run || to_delete.is_empty() {
+                to_delete.len() as u64
+            } else {
+                self.manifests
+                    .delete_manifest_versions(scope_id, &doc.doc_id, &to_delete)
+                    .await?
+            };
+            if deleted > 0 {
+                pruned_documents += 1;
+            }
+            pruned_versions += deleted;
+            retained_versions += (versions.len() as u64).saturating_sub(deleted);
+        }
+
+        Ok(PruneReport {
+            scope_id: scope_id.to_string(),
+            doc_id: None,
+            scanned_documents: docs.len() as u64,
+            pruned_documents,
+            pruned_versions,
+            retained_versions,
+            dry_run: policy.dry_run,
+        })
+    }
+
+    /// Scope-isolated **Mark-and-Sweep GC**.
+    ///
+    /// Safety invariants:
+    /// 1. Only inspects chunks and manifests strictly inside `scope_id`.
+    /// 2. Snapshots candidate chunks BEFORE scanning manifests so any writer that commits a
+    ///    manifest after writing chunks is observed in the mark phase.
+    /// 3. Respects `opts.min_age`: unreferenced chunks newer than `gc_start - opts.min_age` are
+    ///    never reclaimed, protecting concurrent in-flight writes whose manifests have not yet
+    ///    committed. The cutoff is re-checked atomically inside `ChunkMaintenance::delete_chunks`.
+    /// 4. Marks both `ManifestEntry::Chunk` and recursive `ManifestEntry::Tree` references.
+    /// 5. When `opts.dry_run == true`, performs zero writes/deletes.
+    pub async fn gc(&self, scope_id: &str, opts: GcOptions) -> Result<GcReport, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+
+        let gc_start = utc_now_unix_nanos();
+        let cutoff = if opts.min_age.is_zero() {
+            None
+        } else {
+            Some(sub_duration(gc_start, opts.min_age))
+        };
+
+        // Step 1: Snapshot stored chunks strictly within `scope_id` BEFORE scanning manifests.
+        let stored_chunks = self.chunks.list_scope_chunks(scope_id).await?;
+
+        // Step 2 (Mark): Scan all live manifests strictly within `scope_id` and recursively
+        // traverse any future `tree` sub-manifest nodes.
+        let manifests = self.manifests.list_scope_manifests(scope_id).await?;
+        let scanned_manifests = manifests.len() as u64;
+
+        let mut reachable: HashSet<ChunkHash> = HashSet::new();
+        let mut visited_trees: HashSet<ChunkHash> = HashSet::new();
+        let mut tree_queue: VecDeque<(textcas_core::HashAlg, ManifestEntry)> = VecDeque::new();
+
+        for manifest in &manifests {
+            manifest.validate_structure()?;
+            manifest.validate_identity(scope_id, &manifest.doc_id, Some(manifest.version))?;
+            for entry in &manifest.entries {
+                match entry {
+                    ManifestEntry::Inline { .. } => {}
+                    ManifestEntry::Chunk { hash, .. } => {
+                        reachable.insert(hash.clone());
+                    }
+                    ManifestEntry::Tree { hash, .. } => {
+                        reachable.insert(hash.clone());
+                        if visited_trees.insert(hash.clone()) {
+                            tree_queue.push_back((manifest.hash_alg, entry.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        while let Some((alg, tree_entry)) = tree_queue.pop_front() {
+            let ManifestEntry::Tree { ref hash, .. } = tree_entry else {
+                continue;
+            };
+            let fetched = self
+                .chunks
+                .get_chunks(scope_id, std::slice::from_ref(hash))
+                .await?;
+            if let Some(bytes) = fetched.get(hash) {
+                let child_entries = match tree_children(alg, &tree_entry, bytes) {
+                    Ok(children) => Some(children),
+                    Err(_) => serde_json::from_slice::<TreeNodeEntries>(bytes)
+                        .ok()
+                        .map(|node| node.entries),
+                };
+                if let Some(entries) = child_entries {
+                    for entry in entries {
+                        match entry {
+                            ManifestEntry::Inline { .. } => {}
+                            ManifestEntry::Chunk { hash, .. } => {
+                                reachable.insert(hash);
+                            }
+                            ManifestEntry::Tree { ref hash, .. } => {
+                                reachable.insert(hash.clone());
+                                if visited_trees.insert(hash.clone()) {
+                                    tree_queue.push_back((alg, entry));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3 (Sweep selection): Filter unreferenced chunks older than `min_age`.
+        let mut candidate_hashes = Vec::new();
+        let mut candidate_bytes = 0u64;
+
+        for chunk in &stored_chunks {
+            if reachable.contains(&chunk.hash) {
+                continue;
+            }
+            if let Some(cut) = cutoff {
+                if chunk.created_at_unix > cut {
+                    continue;
+                }
+            }
+            candidate_hashes.push(chunk.hash.clone());
+            candidate_bytes += chunk.size;
+        }
+
+        let reachable_chunks = reachable.len() as u64;
+        if opts.dry_run || candidate_hashes.is_empty() {
+            return Ok(GcReport {
+                scanned_manifests,
+                reachable_chunks,
+                reclaimed_chunks: candidate_hashes.len() as u64,
+                reclaimed_bytes: candidate_bytes,
+                dry_run: opts.dry_run,
+            });
+        }
+
+        let (reclaimed_chunks, reclaimed_bytes) = self
+            .chunks
+            .delete_chunks(scope_id, &candidate_hashes, cutoff)
+            .await?;
+
+        Ok(GcReport {
+            scanned_manifests,
+            reachable_chunks,
+            reclaimed_chunks,
+            reclaimed_bytes,
+            dry_run: false,
+        })
+    }
+
+    /// Export a scope (or a single document within `scope_id`) as a verified NDJSON archive.
+    pub async fn export_ndjson<W: Write>(
+        &self,
+        scope_id: &str,
+        opts: ExportOptions,
+        writer: &mut W,
+    ) -> Result<ExportReport, StoreError> {
+        archive_export_ndjson(self, scope_id, opts, writer).await
+    }
+
+    /// Import a verified NDJSON archive into this store, preserving exact version numbers and
+    /// skipping identical pre-existing manifests idempotently.
+    pub async fn import_ndjson<R: BufRead>(
+        &self,
+        opts: ImportOptions,
+        reader: R,
+    ) -> Result<ImportReport, StoreError> {
+        archive_import_ndjson(self, opts, reader).await
     }
 }

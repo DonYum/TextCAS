@@ -15,6 +15,23 @@ fn run_cli(args: &[&str]) -> std::process::Output {
         .expect("failed to execute textcas binary")
 }
 
+fn run_cli_with_stdin(args: &[&str], stdin_bytes: &[u8]) -> std::process::Output {
+    let mut child = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn textcas binary");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(stdin_bytes)
+        .expect("failed to write stdin");
+    child.wait_with_output().expect("failed to wait on textcas")
+}
+
 fn exercise_cli_workflow(backend: &str, store_path: &str) {
     let long_a = "这是第一段超过256字节的稳定性测试内容，用于验证分块、复用和两阶段Diff跳过。".repeat(8);
     let long_b_v1 = "这是第二段将在版本二中修改的内容，用于验证精确行级差异输出。".repeat(8);
@@ -1818,12 +1835,16 @@ fn verify_detects_missing_history_versions_and_truncated_manifests_with_exit_5()
             assert_eq!(err["code"], 5);
         }
 
-        // Case C: Restore v2, delete v1 -> v3 restored_from=1 is dangling -> exit code 5
+        // Case C: Restore v2, add v4 restoring v2, then delete v2 -> v4 restored_from=2 (>= min_retained=1) is dangling -> exit code 5
         std::fs::write(&v2_path, saved_v2).unwrap();
-        std::fs::remove_file(doc_dir.join("v0000000001.json")).unwrap();
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "restore", "doc.md", "2",
+        ]).status.success());
+        std::fs::remove_file(&v2_path).unwrap();
         let out = run_cli(&[
             "--backend", "fs", "--store", root_str, "--scope", "s1",
-            "--json", "verify", "doc.md", "--version", "3",
+            "--json", "verify", "doc.md", "--version", "4",
         ]);
         assert_eq!(out.status.code(), Some(5));
         let err: Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -1967,5 +1988,220 @@ fn json_contracts_for_completions_arg_errors_log_missing_and_config_fallback_and
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600, "expected 0600 permissions on config.toml, got {:o}", mode);
+    }
+}
+
+#[test]
+fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
+    let dir = TempDir::new().unwrap();
+    let sqlite_db = dir.path().join("src.db");
+    let fs_store = dir.path().join("dst-fs");
+    let archive_file = dir.path().join("backup.ndjson");
+    let sqlite_str = sqlite_db.to_str().unwrap();
+    let fs_str = fs_store.to_str().unwrap();
+    let archive_str = archive_file.to_str().unwrap();
+
+    let shared = format!("shared-{}", "跨文档共享段落内容。".repeat(20));
+    let unique_a1 = format!("unique-a1-{}", "文档A第一版独有段落。".repeat(20));
+    let unique_a2 = format!("unique-a2-{}", "文档A第二版独有段落。".repeat(20));
+    let unique_b = format!("unique-b-{}", "文档B独有段落内容。".repeat(20));
+
+    let doc_a_v1 = format!("# A\n\n{}\n\n{}\n", shared, unique_a1);
+    let doc_a_v2 = format!("# A\n\n{}\n\n{}\n", shared, unique_a2);
+    let doc_b_v1 = format!("# B\n\n{}\n\n{}\n", shared, unique_b);
+
+    // Seed SQLite backend
+    for (doc, body) in [
+        ("a.md", doc_a_v1.as_str()),
+        ("a.md", doc_a_v2.as_str()),
+        ("b.md", doc_b_v1.as_str()),
+    ] {
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+            "put", doc, "--text", body,
+        ]);
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // Restore a.md v1 -> v3
+    let out = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "restore", "a.md", "1",
+    ]);
+    assert!(out.status.success());
+
+    // 1. Prune a.md keeping latest 2 versions (v2, v3) via CLI --dry-run then real
+    let dry_prune = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "--json", "prune", "a.md", "--retain-latest", "2", "--dry-run",
+    ]);
+    assert!(dry_prune.status.success());
+    let dp: Value = serde_json::from_slice(&dry_prune.stdout).unwrap();
+    assert_eq!(dp["dry_run"], true);
+    assert_eq!(dp["pruned_versions"], 1);
+    assert_eq!(dp["retained_versions"], 2);
+
+    let real_prune = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "--json", "prune", "a.md", "--retain-latest", "2",
+    ]);
+    assert!(real_prune.status.success());
+    let rp: Value = serde_json::from_slice(&real_prune.stdout).unwrap();
+    assert_eq!(rp["dry_run"], false);
+    assert_eq!(rp["pruned_versions"], 1);
+
+    // Pruned store still passes full verify!
+    let verify_pruned = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "verify", "--all",
+    ]);
+    assert!(
+        verify_pruned.status.success(),
+        "verify after prune failed: {}",
+        String::from_utf8_lossy(&verify_pruned.stderr)
+    );
+
+    // 2. Export SQLite -> NDJSON file -> Import into FS backend -> verify --all
+    let exp = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_str, "--scope", "prod",
+        "--json", "export", "--output", archive_str,
+    ]);
+    assert!(exp.status.success(), "stderr: {}", String::from_utf8_lossy(&exp.stderr));
+    let exp_json: Value = serde_json::from_slice(&exp.stdout).unwrap();
+    assert_eq!(exp_json["documents"], 2);
+    assert_eq!(exp_json["manifests"], 3);
+
+    let imp = run_cli(&[
+        "--backend", "fs", "--store", fs_str,
+        "--json", "import", "--input", archive_str,
+    ]);
+    assert!(imp.status.success(), "stderr: {}", String::from_utf8_lossy(&imp.stderr));
+    let imp_json: Value = serde_json::from_slice(&imp.stdout).unwrap();
+    assert_eq!(imp_json["source_scope_id"], "prod");
+    assert_eq!(imp_json["target_scope_id"], "prod");
+    assert_eq!(imp_json["manifests_inserted"], 3);
+    assert_eq!(imp_json["manifests_skipped"], 0);
+
+    // Re-importing same archive is idempotent
+    let imp2 = run_cli(&[
+        "--backend", "fs", "--store", fs_str,
+        "--json", "import", "--input", archive_str,
+    ]);
+    assert!(imp2.status.success());
+    let imp2_json: Value = serde_json::from_slice(&imp2.stdout).unwrap();
+    assert_eq!(imp2_json["manifests_inserted"], 0);
+    assert_eq!(imp2_json["manifests_skipped"], 3);
+
+    // Full verify on FS backend succeeds!
+    let verify_fs = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "verify", "--all",
+    ]);
+    assert!(
+        verify_fs.status.success(),
+        "verify on FS after import failed: {}",
+        String::from_utf8_lossy(&verify_fs.stderr)
+    );
+
+    // 3. Pipe export (stdout `-`) -> import (stdin `-`) with --target-scope into a fresh SQLite DB
+    let pipe_exp = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "export", "--doc", "a.md", "--output", "-",
+    ]);
+    assert!(pipe_exp.status.success());
+    let sqlite_pipe_db = dir.path().join("piped.db");
+    let pipe_imp = run_cli_with_stdin(
+        &[
+            "--backend", "sqlite", "--store", sqlite_pipe_db.to_str().unwrap(),
+            "--json", "import", "--input", "-", "--target-scope", "staging",
+        ],
+        &pipe_exp.stdout,
+    );
+    assert!(
+        pipe_imp.status.success(),
+        "pipe import failed: {}",
+        String::from_utf8_lossy(&pipe_imp.stderr)
+    );
+    let pipe_json: Value = serde_json::from_slice(&pipe_imp.stdout).unwrap();
+    assert_eq!(pipe_json["source_scope_id"], "prod");
+    assert_eq!(pipe_json["target_scope_id"], "staging");
+    assert_eq!(pipe_json["documents_imported"], 1);
+    assert_eq!(pipe_json["manifests_inserted"], 2);
+
+    assert!(run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_pipe_db.to_str().unwrap(), "--scope", "staging",
+        "verify", "--all",
+    ]).status.success());
+
+    // 4. Tampered archive fails import with exit code 5 (integrity_error)
+    let tampered_path = dir.path().join("tampered.ndjson");
+    let raw_archive = std::fs::read_to_string(&archive_file).unwrap();
+    std::fs::write(&tampered_path, raw_archive.replacen("unique-b-", "TAMPERED-", 1)).unwrap();
+    let bad_imp = run_cli(&[
+        "--backend", "sqlite", "--store", sqlite_pipe_db.to_str().unwrap(),
+        "--json", "import", "--input", tampered_path.to_str().unwrap(),
+    ]);
+    assert_eq!(bad_imp.status.code(), Some(5));
+    let bad_err: Value = serde_json::from_slice(&bad_imp.stderr).unwrap();
+    assert_eq!(bad_err["error"], "integrity_error");
+
+    // 5. Delete doc a.md on FS -> GC dry_run & real GC preserve shared chunk for b.md!
+    let rm_a = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "rm", "a.md",
+    ]);
+    assert!(rm_a.status.success());
+    let rm_a_json: Value = serde_json::from_slice(&rm_a.stdout).unwrap();
+    assert_eq!(rm_a_json["deleted_versions"], 2);
+
+    let gc_dry = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "gc", "--dry-run", "--min-age", "0s",
+    ]);
+    assert!(gc_dry.status.success());
+    let gc_dry_json: Value = serde_json::from_slice(&gc_dry.stdout).unwrap();
+    assert_eq!(gc_dry_json["dry_run"], true);
+    assert_eq!(gc_dry_json["reclaimed_chunks"], 2); // unique_a1 + unique_a2
+
+    let gc_real = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "gc", "--min-age", "0s",
+    ]);
+    assert!(gc_real.status.success());
+    let gc_real_json: Value = serde_json::from_slice(&gc_real.stdout).unwrap();
+    assert_eq!(gc_real_json["dry_run"], false);
+    assert_eq!(gc_real_json["reclaimed_chunks"], 2);
+    assert_eq!(gc_real_json["reachable_chunks"], 2); // shared + unique_b
+
+    // b.md still reconstructs and verifies cleanly!
+    let get_b = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "get", "b.md",
+    ]);
+    assert!(get_b.status.success());
+    assert_eq!(String::from_utf8(get_b.stdout).unwrap(), doc_b_v1);
+
+    // 6. rm --entire-scope deletes all remaining documents & chunks in scope
+    let rm_scope = run_cli(&[
+        "--backend", "fs", "--store", fs_str, "--scope", "prod",
+        "--json", "rm", "--entire-scope",
+    ]);
+    assert!(rm_scope.status.success());
+    let rm_scope_json: Value = serde_json::from_slice(&rm_scope.stdout).unwrap();
+    assert_eq!(rm_scope_json["deleted_documents"], 1);
+    assert_eq!(rm_scope_json["deleted_chunks"], 2);
+
+    // 7. Invalid CLI usage (rm without args, prune without policy, invalid --min-age) -> exit code 2
+    for bad_args in [
+        vec!["rm"],
+        vec!["prune"],
+        vec!["gc", "--min-age", "not-a-duration"],
+    ] {
+        let mut full = vec!["--backend", "fs", "--store", fs_str, "--scope", "prod", "--json"];
+        full.extend(bad_args);
+        let out = run_cli(&full);
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {:?}", full);
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], "invalid_arguments");
+        assert_eq!(err["code"], 2);
     }
 }
