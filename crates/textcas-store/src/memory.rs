@@ -38,6 +38,14 @@ impl ChunkStore for InMemoryStore {
         scope_id: &str,
         chunks: &[ChunkPayload],
     ) -> Result<usize, StoreError> {
+        self.put_with_encoding(scope_id, chunks, false).await
+    }
+    async fn put_with_encoding(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         let normalized = normalize_chunks_for_write(chunks)?;
         if normalized.is_empty() {
@@ -57,7 +65,7 @@ impl ChunkStore for InMemoryStore {
                     HashAlg::Sha256,
                     &chunk.hash,
                     chunk.bytes.len() as u64,
-                    existing,
+                    &crate::codec::decode(&chunk.hash, existing.clone())?,
                 )?;
             }
         }
@@ -66,7 +74,7 @@ impl ChunkStore for InMemoryStore {
         for chunk in &normalized {
             let key = ChunkKey::new(scope_id, chunk.hash.clone());
             if let std::collections::hash_map::Entry::Vacant(e) = guard.chunks.entry(key) {
-                e.insert(chunk.bytes.clone());
+                e.insert(crate::codec::encode(&chunk.bytes, compress)?);
                 inserted += 1;
             }
         }
@@ -87,7 +95,7 @@ impl ChunkStore for InMemoryStore {
         for hash in hashes {
             let key = ChunkKey::new(scope_id, hash.clone());
             if let Some(bytes) = guard.chunks.get(&key) {
-                out.insert(hash.clone(), bytes.clone());
+                out.insert(hash.clone(), crate::codec::decode(hash, bytes.clone())?);
             }
         }
         Ok(out)
@@ -186,7 +194,11 @@ impl ManifestStore for InMemoryStore {
             entries: draft.entries,
         };
         manifest.validate_structure()?;
-        guard.manifests.entry(key).or_default().push(manifest.clone());
+        guard
+            .manifests
+            .entry(key)
+            .or_default()
+            .push(manifest.clone());
         Ok(AppendResult {
             manifest,
             unchanged: false,

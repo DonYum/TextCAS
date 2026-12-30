@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://textcas.dev/spec/v0.1/manifest.schema.json",
   "title": "TextCAS Version Manifest (Schema 1)",
-  "description": "Structured version manifest containing inline text segments, content-addressed chunk references, and reserved recursive tree entries.",
+  "description": "Structured version manifest containing inline text segments, content-addressed chunk references, and recursive tree entries.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -124,8 +124,8 @@
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["type", "hash", "size"],
-          "description": "Reserved for recursive sub-manifest chunk trees in post-v0.1 releases.",
+          "required": ["type", "hash", "size", "depth"],
+          "description": "Canonical tree node reference. Size is the expanded byte length.",
           "properties": {
             "type": {
               "const": "tree"
@@ -136,10 +136,11 @@
             },
             "size": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 1
             },
             "depth": {
-              "type": ["integer", "null"],
+              "type": "integer",
+              "maximum": 12,
               "minimum": 1
             }
           }

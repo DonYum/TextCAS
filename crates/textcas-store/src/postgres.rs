@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, Pool};
 use textcas_core::{
-    required_chunk_hashes, validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash,
+    tree::missing_chunks, validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash,
     ChunkPayload, CoreError, HashAlg, Manifest, VersionSummary, SCHEMA_VERSION,
 };
 use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Transaction};
@@ -130,13 +130,43 @@ async fn read_chunks(
         let hash = ChunkHash::parse(row.try_get::<_, String>(0)?)?;
         let size: i64 = row.try_get(1)?;
         let bytes: Vec<u8> = row.try_get(2)?;
-        verify_chunk(HashAlg::Sha256, &hash, size as u64, &bytes)?;
+        if size < 0 || size as usize != bytes.len() {
+            return Err(CoreError::SizeMismatch {
+                hash,
+                expected: size as u64,
+                actual: bytes.len() as u64,
+            }
+            .into());
+        }
+        let bytes = crate::codec::decode(&hash, bytes)?;
+        verify_chunk(HashAlg::Sha256, &hash, bytes.len() as u64, &bytes)?;
         result.insert(hash, bytes);
     }
     Ok(result)
 }
 
-async fn write_chunks(tx: &Transaction<'_>, scope: &str, chunks: &[ChunkPayload]) -> Result<usize> {
+async fn verify_stored(db: &(impl GenericClient + Sync), m: &Manifest) -> Result<()> {
+    let mut bodies = HashMap::new();
+    loop {
+        let keys = missing_chunks(m, &bodies)?;
+        if keys.is_empty() {
+            break;
+        }
+        bodies.extend(read_chunks(db, &m.scope_id, &keys).await?);
+        if let Some(hash) = keys.into_iter().find(|h| !bodies.contains_key(h)) {
+            return Err(CoreError::MissingChunk { hash }.into());
+        }
+    }
+    verify_manifest_integrity(m, &bodies)?;
+    Ok(())
+}
+
+async fn write_chunks(
+    tx: &Transaction<'_>,
+    scope: &str,
+    chunks: &[ChunkPayload],
+    compress: bool,
+) -> Result<usize> {
     validate_identifier("scope_id", scope)?;
     if chunks.is_empty() {
         return Ok(0);
@@ -146,7 +176,7 @@ async fn write_chunks(tx: &Transaction<'_>, scope: &str, chunks: &[ChunkPayload]
     let mut bodies = Vec::with_capacity(chunks.len());
     for c in &chunks {
         keys.push(c.hash.as_str());
-        bodies.push(c.bytes.as_slice());
+        bodies.push(crate::codec::encode(&c.bytes, compress)?);
     }
     let inserted = tx
         .execute(
@@ -162,13 +192,21 @@ async fn write_chunks(tx: &Transaction<'_>, scope: &str, chunks: &[ChunkPayload]
 #[async_trait]
 impl ChunkStore for PostgresStore {
     async fn put_chunks(&self, scope: &str, chunks: &[ChunkPayload]) -> Result<usize> {
+        self.put_with_encoding(scope, chunks, false).await
+    }
+    async fn put_with_encoding(
+        &self,
+        scope: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize> {
         let mut db = self.client().await?;
         let tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        let count = write_chunks(&tx, scope, chunks).await?;
+        let count = write_chunks(&tx, scope, chunks, compress).await?;
         // A conflicting insert may have committed after the INSERT snapshot. Read in
         // a new statement and verify every reused body before publishing a version.
         if count < chunks.len() {
@@ -283,9 +321,7 @@ async fn insert(tx: &Transaction<'_>, draft: ManifestDraft, next: i64) -> Result
     m.validate_structure()?;
     // The fresh snapshot includes any insert we waited for on conflict.
     // Verify reused bodies together with all other references before publication.
-    let hashes = required_chunk_hashes(&m)?;
-    let chunks = read_chunks(tx, &m.scope_id, &hashes).await?;
-    verify_manifest_integrity(&m, &chunks)?;
+    verify_stored(tx, &m).await?;
     let restored = m.restored_from.map(bigint).transpose()?;
     tx.execute(
         "INSERT INTO textcas_manifests
@@ -307,6 +343,14 @@ async fn insert(tx: &Transaction<'_>, draft: ManifestDraft, next: i64) -> Result
 #[async_trait]
 impl AtomicWriter for PostgresStore {
     async fn save(&self, draft: ManifestDraft, chunks: &[ChunkPayload]) -> Result<SaveResult> {
+        self.save_with_encoding(draft, chunks, false).await
+    }
+    async fn save_with_encoding(
+        &self,
+        draft: ManifestDraft,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<SaveResult> {
         let mut db = self.client().await?;
         let tx = db
             .build_transaction()
@@ -321,9 +365,7 @@ impl AtomicWriter for PostgresStore {
                     && m.total_bytes == draft.total_bytes
                     && m.content_hash == draft.content_hash
                 {
-                    let keys = required_chunk_hashes(&m)?;
-                    let stored = read_chunks(&*tx, &m.scope_id, &keys).await?;
-                    verify_manifest_integrity(&m, &stored)?;
+                    verify_stored(&*tx, &m).await?;
                     tx.commit().await?;
                     return Ok(SaveResult {
                         manifest: m,
@@ -334,7 +376,7 @@ impl AtomicWriter for PostgresStore {
                 }
             }
         }
-        let chunks_written = write_chunks(&tx, &draft.scope_id, chunks).await?;
+        let chunks_written = write_chunks(&tx, &draft.scope_id, chunks, compress).await?;
         let manifest = insert(&tx, draft, next).await?;
         tx.commit().await?;
         Ok(SaveResult {

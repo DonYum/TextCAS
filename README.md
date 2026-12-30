@@ -10,10 +10,11 @@ Each version is stored as an immutable **Manifest** (Schema 1 JSON) rather than 
 
 - **Short segments are stored inline** (`< 256` bytes by default, avoiding hash/pointer overhead for headings or short lines).
 - **Longer segments are stored as immutable content-addressed Chunks** addressed strictly by `(scope_id, hash)` (`sha256`) for multi-tenant isolation.
-- **Schema-ready for future evolution**: `ManifestEntry::Tree` is reserved in Schema 1 for recursive sub-manifests, and optional `parent_version` is populated/reserved for future proposal/draft branching.
+- **Opt-in recursive chunking** with `ChunkConfig { max_chunk_bytes: Some(32 * 1024), ..Default::default() }`. Existing struct literals must add the new field or use a default update. Upgrade readers before enabling tree writes.
+- **Optional zstd** with `textcas-store/zstd` and `TextCas::new(store.clone(), CompressedChunkStore::new(store))`. See the [format and compatibility rules](spec/README.md).
 - **Two-stage Sans-I/O diff**:
   1. `plan_diff` (in `textcas-core`, zero I/O) aligns manifests purely by entry signatures—identical chunks are skipped without loading chunk bodies, returning only changed `required_hashes`.
-  2. The store/service layer (`TextCas::diff` / `TextCas::diff_against_text`) fetches only `required_hashes` from `ChunkStore` and passes them to pure `execute_diff` (in `textcas-core`) for chunk verification and fine-grained line diffs.
+  2. The store/service layer (`TextCas::diff` / `TextCas::diff_against_text`) progressively resolves changed nodes and leaves from `ChunkStore` and passes them to pure `execute_diff` (in `textcas-core`) for chunk verification and fine-grained line diffs.
 
 ## Installation
 

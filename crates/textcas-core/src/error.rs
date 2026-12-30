@@ -17,6 +17,9 @@ pub enum CoreError {
     #[error("unsupported manifest entry type in v0.1: '{0}'")]
     UnsupportedEntryType(&'static str),
 
+    #[error("invalid tree: {0}")]
+    InvalidTree(&'static str),
+
     #[error("invalid version number: {0} (must be >= 1)")]
     InvalidVersion(u64),
 

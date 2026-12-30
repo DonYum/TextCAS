@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use textcas_core::{
     chunk_text, execute_diff_against_text, execute_diff_with_options, plan_diff,
-    plan_diff_against_text, reconstruct_text, required_chunk_hashes, validate_identifier,
-    validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig, CoreError, DiffOptions,
-    DiffResult, Manifest, ManifestEntry, VerifyReport, VersionSummary,
+    plan_diff_against_text, reconstruct_text, tree::missing_chunks, validate_identifier,
+    validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig, ChunkHash, CoreError,
+    DiffOptions, DiffResult, Manifest, ManifestEntry, VerifyReport, VersionSummary,
 };
 
 use crate::error::StoreError;
@@ -114,7 +114,9 @@ where
 
         #[cfg(feature = "postgres")]
         if let Some(writer) = self.manifests.atomic_writer() {
-            return writer.save(draft, &chunked.chunks).await;
+            return writer
+                .save_with_encoding(draft, &chunked.chunks, self.chunks.compress_writes())
+                .await;
         }
 
         // Pre-check `expected_version` / `skip_if_unchanged` before writing chunks so obvious
@@ -167,7 +169,9 @@ where
         let appended = self.manifests.append_manifest(draft).await?;
         if appended.unchanged {
             appended.manifest.validate_structure()?;
-            appended.manifest.validate_identity(scope_id, doc_id, None)?;
+            appended
+                .manifest
+                .validate_identity(scope_id, doc_id, None)?;
             self.verify_manifest_chunks(scope_id, &appended.manifest)
                 .await?;
         }
@@ -237,11 +241,7 @@ where
     }
 
     /// Fetch and reconstruct the latest version of `(scope_id, doc_id)`.
-    pub async fn get_latest(
-        &self,
-        scope_id: &str,
-        doc_id: &str,
-    ) -> Result<GetResult, StoreError> {
+    pub async fn get_latest(&self, scope_id: &str, doc_id: &str) -> Result<GetResult, StoreError> {
         let manifest = self.get_latest_manifest(scope_id, doc_id).await?;
         let text = self.reconstruct_for_manifest(scope_id, &manifest).await?;
         Ok(GetResult { manifest, text })
@@ -380,13 +380,11 @@ where
         let new_manifest = self.get_manifest(scope_id, doc_id, new_version).await?;
 
         let plan = plan_diff(&old_manifest, &new_manifest)?;
-        let chunks = if plan.required_hashes().is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks
-                .get_chunks(scope_id, plan.required_hashes())
-                .await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| {
+                plan.missing_hashes(old_manifest.hash_alg, map)
+            })
+            .await?;
 
         Ok(execute_diff_with_options(
             &old_manifest,
@@ -418,13 +416,11 @@ where
         chunk_cfg.hash_alg = base_manifest.hash_alg;
 
         let plan = plan_diff_against_text(&base_manifest, draft_text, &chunk_cfg)?;
-        let chunks = if plan.required_hashes().is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks
-                .get_chunks(scope_id, plan.required_hashes())
-                .await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| {
+                plan.missing_hashes(base_manifest.hash_alg, map)
+            })
+            .await?;
 
         Ok(execute_diff_against_text(
             &base_manifest,
@@ -454,12 +450,9 @@ where
 
         let target = self.get_manifest(scope_id, doc_id, target_version).await?;
         // Verify all referenced chunks are intact before recording the restored version.
-        let required = required_chunk_hashes(&target)?;
-        let chunks = if required.is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks.get_chunks(scope_id, &required).await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| missing_chunks(&target, map))
+            .await?;
         let _ = verify_manifest_integrity(&target, &chunks)?;
 
         let message = opts
@@ -496,12 +489,9 @@ where
         let manifest = self.get_manifest(scope_id, doc_id, version).await?;
         self.verify_manifest_references(scope_id, doc_id, &manifest)
             .await?;
-        let required = required_chunk_hashes(&manifest)?;
-        let chunks = if required.is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks.get_chunks(scope_id, &required).await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| missing_chunks(&manifest, map))
+            .await?;
         Ok(verify_manifest_integrity(&manifest, &chunks)?)
     }
 
@@ -585,12 +575,9 @@ where
         scope_id: &str,
         manifest: &Manifest,
     ) -> Result<(), StoreError> {
-        let required = required_chunk_hashes(manifest)?;
-        let chunks = if required.is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks.get_chunks(scope_id, &required).await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| missing_chunks(manifest, map))
+            .await?;
         let _ = verify_manifest_integrity(manifest, &chunks)?;
         Ok(())
     }
@@ -600,12 +587,28 @@ where
         scope_id: &str,
         manifest: &Manifest,
     ) -> Result<String, StoreError> {
-        let required = required_chunk_hashes(manifest)?;
-        let chunks = if required.is_empty() {
-            HashMap::new()
-        } else {
-            self.chunks.get_chunks(scope_id, &required).await?
-        };
+        let chunks = self
+            .resolve_chunks(scope_id, |map| missing_chunks(manifest, map))
+            .await?;
         Ok(reconstruct_text(manifest, &chunks)?)
+    }
+
+    async fn resolve_chunks(
+        &self,
+        scope: &str,
+        next: impl Fn(&HashMap<ChunkHash, Vec<u8>>) -> Result<Vec<ChunkHash>, CoreError>,
+    ) -> Result<HashMap<ChunkHash, Vec<u8>>, StoreError> {
+        let mut bodies = HashMap::new();
+        loop {
+            let keys = next(&bodies)?;
+            if keys.is_empty() {
+                return Ok(bodies);
+            }
+            let fetched = self.chunks.get_chunks(scope, &keys).await?;
+            if let Some(hash) = keys.into_iter().find(|key| !fetched.contains_key(key)) {
+                return Err(CoreError::MissingChunk { hash }.into());
+            }
+            bodies.extend(fetched);
+        }
     }
 }

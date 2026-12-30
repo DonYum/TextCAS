@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TextCAS Schema 1 Tree Node",
+  "description": "Canonical UTF-8 JSON, max 16384 bytes. Check serialization, hash, child depths and expanded size per spec/README.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "depth",
+    "entries"
+  ],
+  "properties": {
+    "depth": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 12
+    },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64
+    }
+  },
+  "if": {
+    "properties": {
+      "depth": {
+        "const": 1
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "entries": {
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "hash",
+            "size"
+          ],
+          "properties": {
+            "type": {
+              "const": "chunk"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            }
+          }
+        }
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "entries": {
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "hash",
+            "size",
+            "depth"
+          ],
+          "properties": {
+            "type": {
+              "const": "tree"
+            },
+            "hash": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            },
+            "depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 11
+            }
+          }
+        }
+      }
+    }
+  }
+}

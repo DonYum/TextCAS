@@ -79,8 +79,8 @@ struct ReservedTreeVector {
 }
 
 fn load_golden_vectors() -> GoldenFile {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../spec/vectors/v1-golden-vectors.json");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/v1-golden-vectors.json");
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read golden vectors at {}: {}", path.display(), e));
     serde_json::from_str(&raw).expect("valid golden vector JSON")
@@ -99,6 +99,7 @@ fn golden_vectors_reconstruct_verify_and_chunk_match() {
     assert_eq!(golden.schema, SCHEMA_VERSION);
 
     let cfg = ChunkConfig {
+        max_chunk_bytes: None,
         inline_threshold: golden.default_inline_threshold,
         strategy: ChunkStrategy::MarkdownSemantic,
         hash_alg: HashAlg::Sha256,
@@ -162,7 +163,10 @@ fn golden_vectors_two_stage_diff_skips_unchanged_chunks() {
 
         assert!(!result.stats.is_identical);
         assert_eq!(result.stats.skipped_chunks, vec.expected_skipped_chunks);
-        assert_eq!(result.stats.loaded_chunks, vec.expected_required_hashes.len());
+        assert_eq!(
+            result.stats.loaded_chunks,
+            vec.expected_required_hashes.len()
+        );
         assert_eq!(result.hunks.len(), 1);
         assert!(result.hunks[0]
             .lines
@@ -180,7 +184,7 @@ fn golden_vectors_two_stage_diff_skips_unchanged_chunks() {
 }
 
 #[test]
-fn golden_reserved_tree_entry_parses_and_rejects_cleanly() {
+fn golden_reserved_tree_requires_payload_only_for_reconstruction() {
     let golden = load_golden_vectors();
     let manifest = &golden.reserved_tree_vector.manifest;
     assert_eq!(
@@ -188,18 +192,15 @@ fn golden_reserved_tree_entry_parses_and_rejects_cleanly() {
         "reserved_tree_entry_parses_but_rejected_in_v01"
     );
     assert!(manifest.validate_structure().is_ok());
-    assert_eq!(
-        required_chunk_hashes(manifest),
-        Err(CoreError::UnsupportedEntryType("tree"))
-    );
-    assert_eq!(
+    assert_eq!(required_chunk_hashes(manifest).unwrap().len(), 1);
+    assert!(matches!(
         reconstruct_text(manifest, &HashMap::new()),
-        Err(CoreError::UnsupportedEntryType("tree"))
-    );
-    assert_eq!(
-        plan_diff(manifest, manifest),
-        Err(CoreError::UnsupportedEntryType("tree"))
-    );
+        Err(CoreError::MissingChunk { .. })
+    ));
+    assert!(plan_diff(manifest, manifest)
+        .unwrap()
+        .required_hashes()
+        .is_empty());
 }
 
 #[test]
@@ -220,16 +221,19 @@ fn lossless_roundtrip_across_edge_cases_and_strategies() {
     let configs = [
         ChunkConfig::default(),
         ChunkConfig {
+            max_chunk_bytes: None,
             inline_threshold: 0,
             strategy: ChunkStrategy::MarkdownSemantic,
             hash_alg: HashAlg::Sha256,
         },
         ChunkConfig {
+            max_chunk_bytes: None,
             inline_threshold: usize::MAX,
             strategy: ChunkStrategy::MarkdownSemantic,
             hash_alg: HashAlg::Sha256,
         },
         ChunkConfig {
+            max_chunk_bytes: None,
             inline_threshold: 64,
             strategy: ChunkStrategy::BlankLineParagraph,
             hash_alg: HashAlg::Sha256,
@@ -427,6 +431,7 @@ fn interop_vectors_match_writer_and_policy_independent_reader() {
     for case in cases {
         let v = case.vector;
         let cfg = ChunkConfig {
+            max_chunk_bytes: None,
             inline_threshold: case.inline_threshold,
             strategy: match case.strategy.as_str() {
                 "markdown" => ChunkStrategy::MarkdownSemantic,
@@ -487,6 +492,7 @@ fn golden_enhanced_diff_and_draft_diff_vectors() {
     assert!(!golden.draft_diff_vectors.is_empty());
 
     let cfg = ChunkConfig {
+        max_chunk_bytes: None,
         inline_threshold: golden.default_inline_threshold,
         strategy: ChunkStrategy::MarkdownSemantic,
         hash_alg: HashAlg::Sha256,
@@ -585,10 +591,19 @@ fn golden_enhanced_diff_and_draft_diff_vectors() {
         assert_eq!(result.new_version, None);
         assert_eq!(result.new_label.as_deref(), Some("draft"));
         assert_eq!(result.stats.skipped_chunks, vec.expected_skipped_chunks);
-        assert_eq!(result.stats.loaded_chunks, vec.expected_required_hashes.len());
+        assert_eq!(
+            result.stats.loaded_chunks,
+            vec.expected_required_hashes.len()
+        );
         assert_eq!(result.hunks.len(), 1);
-        assert_eq!(result.hunks[0].old_start_line, Some(vec.expected_old_start_line));
-        assert_eq!(result.hunks[0].new_start_line, Some(vec.expected_new_start_line));
+        assert_eq!(
+            result.hunks[0].old_start_line,
+            Some(vec.expected_old_start_line)
+        );
+        assert_eq!(
+            result.hunks[0].new_start_line,
+            Some(vec.expected_new_start_line)
+        );
 
         let unified = format_unified_diff(&result);
         for needle in &vec.expected_unified_substrings {
@@ -693,7 +708,9 @@ fn cross_chunk_modifications_context_folding_and_line_number_fallback() {
 
     // Build a 3-chunk document: chunk0 (unchanged), chunk1 (multi-line code block with 2 distant edits),
     // chunk2 (modified paragraph without trailing newline).
-    let unchanged_p = "第一段保持完全不变的长文本，用于验证版本间对比时前部未变块零加载与草稿对比行号精确。".repeat(6);
+    let unchanged_p =
+        "第一段保持完全不变的长文本，用于验证版本间对比时前部未变块零加载与草稿对比行号精确。"
+            .repeat(6);
     let mut code_v1 = String::from("```rust\n");
     let mut code_v2 = String::from("```rust\n");
     for i in 1..=14 {

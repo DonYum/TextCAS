@@ -55,11 +55,19 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
    { "type": "chunk", "hash": "<64-hex>", "size": 612 }
    ```
    Reference to an immutable content-addressed chunk in `(scope_id, hash)` whose exact UTF-8 byte length is `size`.
-3. **`tree` (reserved in v0.1)**:
+3. **`tree`**:
    ```json
    { "type": "tree", "hash": "<64-hex>", "size": 65536, "depth": 1 }
    ```
-   Reserved for recursive sub-manifest trees in future releases. v0.1 parsers MUST recognize this variant during deserialization and return an explicit unsupported-entry error when asked to reconstruct or diff a `tree` entry.
+   A tree references an immutable node in the same scope and hash namespace as leaves. Writers MUST include depth. Legacy readers that reject this variant must be upgraded before enabling tree writes.
+
+### Tree node encoding
+
+A node is a UTF-8 JSON object conforming to [tree.schema.json](tree.schema.json). Its canonical byte sequence has no BOM, whitespace or final newline. Emit fields in the order `depth`, `entries`. Each entry has `type`, `hash`, `size` and, only for tree entries, `depth` in that order. Use unescaped ASCII strings and minimal unsigned decimal integers. Extra fields, duplicates and alternate spellings are invalid. The node digest is SHA-256 of these exact bytes before compression. The root version's `content_hash` remains SHA-256 of the concatenated original UTF-8 text.
+
+* A node has 1–64 ordered children, at most 16,384 serialized bytes and depth 1–12 inclusive. At depth 1 all children are chunks. At larger depths all children are trees of depth exactly one less. The caller checks the reference depth against the node and verifies the node hash before descending. Self references and cycles are invalid. Strict depth descent bounds every path while allowing reuse of a node in multiple positions.
+* `size` on a tree counts expanded UTF-8 bytes, including repeated references each time. All child sizes must be positive. Sum with checked unsigned 64-bit arithmetic and compare to the parent reference. Verify leaf byte lengths, UTF-8 and hashes, then verify the total length and document digest. A missing or malformed node fails reconstruction, verification and any Diff that needs it.
+* [Tree vectors](vectors/v1-trees.json) use the shared `blobs` dictionary overlaid by each case's `overrides`. Values are decoded JSON strings whose UTF-8 bytes are stored at the given keys. The cyclic fixture deliberately supplies a self-referencing body at a stale address and must fail hash verification. The child-depth fixture has a valid digest and fails the descent rule.
 
 ## 4. Lossless Reconstruction & Integrity Verification
 
@@ -77,14 +85,21 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
 - Chunking strategy is a **write-side policy**; readers and differs MUST work on any valid manifest regardless of the writer's threshold or chunker.
 - Default v0.1 strategy: **Markdown semantic block chunking** (top-level CommonMark/GFM block start offsets with lossless contiguous UTF-8 byte slicing), with `inline_threshold = 256` bytes (`segment.len() < 256` -> `inline`; `segment.len() >= 256` -> `chunk`).
 
+The Rust writer keeps `max_chunk_bytes = None` by default. Setting `Some(32768)`, for example, splits only segments larger than 32 KiB, before applying the inline threshold. Leaf boundaries use FastCDC 2020 with maximum M (capped at 16 MiB), average min(M/2, 4 MiB) and minimum min(average/4, 1 MiB), rounding down to UTF-8 boundaries and restarting at the actual cut. Limits below 1 KiB use bounded UTF-8 slices because FastCDC requires a 1 KiB maximum. Values below four are raised to four bytes. Group consecutive leaves in sets of up to 64 and repeat until one root remains. These limits apply to leaves, independently of node serialization size.
+
+### Optional physical compression
+
+The Rust `textcas-store/zstd` feature enables `CompressedChunkStore::new(store)`. `.with_compression(false)` disables new compressed writes and keeps mixed reads. Plain UTF-8 payloads remain valid. An encoded payload consists of hex `ff 54 43 5a 01`, a little-endian u32 original length and one zstd frame. The first byte cannot occur in UTF-8. Writers use level 3, store raw payloads over 64 MiB and keep the encoded form only when smaller. Decoders enforce the length bound and verify the plaintext digest. Without the feature, encoded reads fail with `CompressionUnavailable`. SQL chunk sizes and storage statistics count physical bytes. Manifest addresses and sizes are independent of encoding. Existing keys are reused after verifying the decoded payload. Third-party stores must support encoded writes through `put_with_encoding` and decode on read.
+
 ## 6. Two-Stage Diff Semantics
 
 1. **Stage 1 (Manifest alignment — zero chunk I/O)**:
    - Each entry is represented by its content hash (`sha256(inline.text)` for `inline`, `chunk.hash` for `chunk`).
    - Matching entry signatures are skipped without loading chunk bodies.
-   - Only chunk hashes inside changed spans are returned in `required_hashes`.
+   - Tree signatures include the node hash, depth and expanded length. They are distinct from leaf signatures. Aligned subtrees are skipped in constant time per matching reference, with no node or leaf fetch.
+   - For trees, `required_hashes` covers immediate changed references. Ask `DiffPlan::missing_hashes` with the accumulated map for each batch. The service fetches changed nodes deepest first and the pure core realigns after each level. Draft nodes come from memory. Stop at an empty batch, or fail on a missing requested address. For full reads, `tree::missing_chunks` performs the corresponding traversal without skipping references.
 2. **Stage 2 (Changed-span fine-grained diff)**:
-   - Caller fetches only `required_hashes` for the target `scope_id`.
+   - The caller supplies the resolved map for the target scope. Only changed leaf ranges are assembled. A cut within a long line can yield a partial line. Byte coordinates are document-relative and entry ranges refer to enclosing root entries.
    - Core verifies every fetched chunk hash, reconstructs each changed span, and computes line-level diffs per changed span, reporting exact byte offsets (`old_byte_range`, `new_byte_range`) and entry ranges.
 
 ## 7. Append-Only, Restore, Optimistic Locking & Concurrency Semantics (v0.1)

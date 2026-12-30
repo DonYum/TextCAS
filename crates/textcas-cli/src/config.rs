@@ -135,6 +135,7 @@ pub struct ResolvedConfig {
 impl ResolvedConfig {
     pub fn chunk_config(&self) -> ChunkConfig {
         ChunkConfig {
+            max_chunk_bytes: None,
             inline_threshold: self.inline_threshold,
             strategy: self.strategy.to_chunk_strategy(),
             hash_alg: HashAlg::Sha256,

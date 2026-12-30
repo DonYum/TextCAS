@@ -1,0 +1,250 @@
+{
+  "text": "甲🙂a\r\n甲🙂a\r\n",
+  "blobs": {
+    "75d39a43b4ab84fc0fa7cd16be4bafaee92d2df4f7fb6218b1b0baefa1d9b754": "甲🙂",
+    "8e4621379786ef42a4fec155cd525c291dd7db3c1fde3478522f4f61c03fd1bd": "a\r\n",
+    "073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a": "{\"depth\":1,\"entries\":[{\"type\":\"chunk\",\"hash\":\"75d39a43b4ab84fc0fa7cd16be4bafaee92d2df4f7fb6218b1b0baefa1d9b754\",\"size\":7},{\"type\":\"chunk\",\"hash\":\"8e4621379786ef42a4fec155cd525c291dd7db3c1fde3478522f4f61c03fd1bd\",\"size\":3}]}",
+    "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2": "{\"depth\":2,\"entries\":[{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1},{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1}]}",
+    "a17d651fd1b7d94b6145d35cabe7f2078ebe1a049e1f6417706fb7932bc89622": "{\"depth\":2,\"entries\":[{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":11,\"depth\":1},{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1}]}",
+    "1a11515b04ac5d92f8fb9c3dbfc2bb226128caf8a7877a7e8387e2e84aa3a3d6": "{\"depth\":3,\"entries\":[{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1},{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1}]}"
+  },
+  "cases": [
+    {
+      "name": "nested_shared",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20,
+            "depth": 2
+          }
+        ]
+      },
+      "error": null,
+      "overrides": {}
+    },
+    {
+      "name": "depth_limit",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20,
+            "depth": 13
+          }
+        ]
+      },
+      "error": "tree",
+      "overrides": {}
+    },
+    {
+      "name": "missing_depth",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20
+          }
+        ]
+      },
+      "error": "tree",
+      "overrides": {}
+    },
+    {
+      "name": "size_mismatch",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 21,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 21,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "size",
+      "overrides": {}
+    },
+    {
+      "name": "hash_mismatch",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "hash",
+      "overrides": {
+        "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2": "{\"depth\":1,\"entries\":[{\"type\":\"chunk\",\"hash\":\"75d39a43b4ab84fc0fa7cd16be4bafaee92d2df4f7fb6218b1b0baefa1d9b754\",\"size\":7},{\"type\":\"chunk\",\"hash\":\"8e4621379786ef42a4fec155cd525c291dd7db3c1fde3478522f4f61c03fd1bd\",\"size\":3}]}"
+      }
+    },
+    {
+      "name": "child_size",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 21,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "a17d651fd1b7d94b6145d35cabe7f2078ebe1a049e1f6417706fb7932bc89622",
+            "size": 21,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "size",
+      "overrides": {}
+    },
+    {
+      "name": "child_depth",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "1a11515b04ac5d92f8fb9c3dbfc2bb226128caf8a7877a7e8387e2e84aa3a3d6",
+            "size": 20,
+            "depth": 3
+          }
+        ]
+      },
+      "error": "tree",
+      "overrides": {}
+    },
+    {
+      "name": "cycle",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "hash",
+      "overrides": {
+        "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2": "{\"depth\":2,\"entries\":[{\"type\":\"tree\",\"hash\":\"50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2\",\"size\":20,\"depth\":2}]}"
+      }
+    },
+    {
+      "name": "bad_leaf",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "50f5f31029cc342d189b4f25e83ecbd73aedae2332f3a0865be410aa4e1657a2",
+            "size": 20,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "hash",
+      "overrides": {
+        "8e4621379786ef42a4fec155cd525c291dd7db3c1fde3478522f4f61c03fd1bd": "z\r\n"
+      }
+    },
+    {
+      "name": "noncanonical",
+      "manifest": {
+        "schema": 1,
+        "scope_id": "s",
+        "doc_id": "d",
+        "hash_alg": "sha256",
+        "version": 1,
+        "created_at": "2026-12-30T00:00:00Z",
+        "content_hash": "0a3fd75a94511db08821577418e43b842ae319dee5f18e9b910773c5badf6796",
+        "total_bytes": 20,
+        "entries": [
+          {
+            "type": "tree",
+            "hash": "a3f878c1fa964edec656487ec49f24044b5202df5c33471ff6744741414c18b0",
+            "size": 20,
+            "depth": 2
+          }
+        ]
+      },
+      "error": "tree",
+      "overrides": {
+        "a3f878c1fa964edec656487ec49f24044b5202df5c33471ff6744741414c18b0": "{\"depth\":2,\"entries\":[{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1},{\"type\":\"tree\",\"hash\":\"073c60b1f63cce1f9cde5783a192894b04e492aaa6584a3625135d44d236d00a\",\"size\":10,\"depth\":1}]}\n"
+      }
+    }
+  ]
+}
