@@ -104,6 +104,10 @@ pub struct DiffLine {
     pub inline_spans: Vec<InlineSpan>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Fine-grained line diff for one hunk inside a changed manifest span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffHunk {
@@ -112,19 +116,25 @@ pub struct DiffHunk {
     pub old_byte_range: Range<u64>,
     pub new_byte_range: Range<u64>,
     /// 1-based starting line number in the old document (or `0` / preceding line on pure insert),
-    /// populated when all preceding entries have known line counts without loading skipped chunks.
+    /// populated when all preceding entries have known line counts without loading skipped chunks
+    /// and the hunk does not end on an unresolved mid-line chunk boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_start_line: Option<usize>,
     /// Number of old-side lines covered by this hunk.
     #[serde(default)]
     pub old_line_count: usize,
     /// 1-based starting line number in the new document (or `0` / preceding line on pure delete),
-    /// populated when all preceding entries have known line counts without loading skipped chunks.
+    /// populated when all preceding entries have known line counts without loading skipped chunks
+    /// and the hunk does not end on an unresolved mid-line chunk boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_start_line: Option<usize>,
     /// Number of new-side lines covered by this hunk.
     #[serde(default)]
     pub new_line_count: usize,
+    /// True when this hunk ends mid-line right before a skipped (unloaded) unchanged chunk,
+    /// so its trailing line fragment is not an EOF missing newline.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ends_mid_line: bool,
     pub lines: Vec<DiffLine>,
 }
 
@@ -394,7 +404,7 @@ pub fn execute_diff(
 /// highlight spans).
 ///
 /// Exact 1-based document line numbers (`old_start_line` / `new_start_line`) are populated
-/// whenever all preceding entries have known newline counts without loading skipped chunks
+/// whenever all preceding entries have known line counts without loading skipped chunks
 /// (for example inline entries, or unchanged chunks already present in `chunks`).
 pub fn execute_diff_with_options(
     old: &Manifest,
@@ -415,82 +425,8 @@ pub fn execute_diff_with_options(
         });
     }
 
-    let mut hunks = Vec::new();
-    let mut added_lines = 0usize;
-    let mut deleted_lines = 0usize;
-    let mut base_old_newlines: Option<usize> = Some(0);
-    let mut base_new_newlines: Option<usize> = Some(0);
-
-    for segment in &plan.segments {
-        match segment {
-            PlanSegment::Unchanged {
-                old_entry_range,
-                new_entry_range,
-                ..
-            } => {
-                validate_entry_range("old", old_entry_range, old.entries.len())?;
-                validate_entry_range("new", new_entry_range, new.entries.len())?;
-
-                if base_old_newlines.is_some() || base_new_newlines.is_some() {
-                    let seg_newlines = count_unchanged_pair_newlines(
-                        old,
-                        old_entry_range.clone(),
-                        new,
-                        new_entry_range.clone(),
-                        chunks,
-                    )?;
-                    match seg_newlines {
-                        Some(n) => {
-                            if let Some(ref mut v) = base_old_newlines {
-                                *v += n;
-                            }
-                            if let Some(ref mut v) = base_new_newlines {
-                                *v += n;
-                            }
-                        }
-                        None => {
-                            base_old_newlines = None;
-                            base_new_newlines = None;
-                        }
-                    }
-                }
-            }
-            PlanSegment::Changed {
-                old_entry_range,
-                new_entry_range,
-                old_byte_range,
-                new_byte_range,
-            } => {
-                validate_entry_range("old", old_entry_range, old.entries.len())?;
-                validate_entry_range("new", new_entry_range, new.entries.len())?;
-
-                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
-                let new_text = assemble_slice(new, new_entry_range.clone(), chunks)?;
-
-                diff_changed_segment(
-                    &old_text,
-                    &new_text,
-                    old_entry_range.clone(),
-                    new_entry_range.clone(),
-                    old_byte_range.clone(),
-                    new_byte_range.clone(),
-                    base_old_newlines,
-                    base_new_newlines,
-                    options,
-                    &mut hunks,
-                    &mut added_lines,
-                    &mut deleted_lines,
-                );
-
-                if let Some(ref mut v) = base_old_newlines {
-                    *v += count_newlines(&old_text);
-                }
-                if let Some(ref mut v) = base_new_newlines {
-                    *v += count_newlines(&new_text);
-                }
-            }
-        }
-    }
+    let source = SegmentSource::Manifests { old, new, chunks };
+    let (hunks, added_lines, deleted_lines) = execute_segments(&source, plan, options)?;
 
     let is_identical = hunks.is_empty();
     let stats = DiffStats {
@@ -518,8 +454,8 @@ pub fn execute_diff_with_options(
 ///
 /// Only chunks referenced in `plan.required_hashes()` (changed chunks from `old`) are verified
 /// and read from `chunks`. Because every unchanged segment is byte-identical to its corresponding
-/// slice of `draft_text`, exact document-level `old_start_line` and `new_start_line` are always
-/// computed with zero unchanged-chunk I/O.
+/// slice of `draft_text`, exact document-level `old_start_line` and `new_start_line` (and
+/// mid-line boundary expansion) are always computed with zero unchanged-chunk I/O.
 pub fn execute_diff_against_text(
     old: &Manifest,
     draft_text: &str,
@@ -530,55 +466,12 @@ pub fn execute_diff_against_text(
     old.validate_structure()?;
     old.ensure_v01_entries_supported()?;
 
-    let mut hunks = Vec::new();
-    let mut added_lines = 0usize;
-    let mut deleted_lines = 0usize;
-    let mut base_old_newlines: usize = 0;
-    let mut base_new_newlines: usize = 0;
-
-    for segment in &plan.segments {
-        match segment {
-            PlanSegment::Unchanged {
-                old_entry_range,
-                new_byte_range,
-                ..
-            } => {
-                validate_entry_range("old", old_entry_range, old.entries.len())?;
-                let unchanged_slice = slice_draft_text(draft_text, new_byte_range)?;
-                let nl = count_newlines(unchanged_slice);
-                base_old_newlines += nl;
-                base_new_newlines += nl;
-            }
-            PlanSegment::Changed {
-                old_entry_range,
-                new_entry_range,
-                old_byte_range,
-                new_byte_range,
-            } => {
-                validate_entry_range("old", old_entry_range, old.entries.len())?;
-                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
-                let new_text = slice_draft_text(draft_text, new_byte_range)?;
-
-                diff_changed_segment(
-                    &old_text,
-                    new_text,
-                    old_entry_range.clone(),
-                    new_entry_range.clone(),
-                    old_byte_range.clone(),
-                    new_byte_range.clone(),
-                    Some(base_old_newlines),
-                    Some(base_new_newlines),
-                    options,
-                    &mut hunks,
-                    &mut added_lines,
-                    &mut deleted_lines,
-                );
-
-                base_old_newlines += count_newlines(&old_text);
-                base_new_newlines += count_newlines(new_text);
-            }
-        }
-    }
+    let source = SegmentSource::Draft {
+        old,
+        draft_text,
+        chunks,
+    };
+    let (hunks, added_lines, deleted_lines) = execute_segments(&source, plan, options)?;
 
     let is_identical = hunks.is_empty();
     let stats = DiffStats {
@@ -605,8 +498,8 @@ pub fn execute_diff_against_text(
 ///
 /// Emits standard `@@ -L,C +L,C @@` headers whenever exact document-level line numbers are
 /// available (falling back to byte/entry coordinates when preceding unchanged chunks were
-/// skipped), and renders `[-deleted-]` / `{+inserted+}` inline markers when inline spans are
-/// present on changed lines.
+/// skipped or a hunk ends on an unresolved mid-line boundary), and renders `[-deleted-]` /
+/// `{+inserted+}` inline markers when inline spans are present on changed lines.
 pub fn format_unified_diff(result: &DiffResult) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -665,13 +558,14 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
             };
             out.push(prefix);
             if line.inline_spans.is_empty() {
-                out.push_str(&line.text);
-                if !line.text.ends_with('\n') {
-                    out.push('\n');
-                    out.push_str("\\ No newline at end of file\n");
-                }
+                render_plain_line(&line.text, hunk.ends_mid_line, &mut out);
             } else {
-                render_inline_marked_line(&line.text, &line.inline_spans, &mut out);
+                render_inline_marked_line(
+                    &line.text,
+                    &line.inline_spans,
+                    hunk.ends_mid_line,
+                    &mut out,
+                );
             }
         }
     }
@@ -688,6 +582,445 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
     out
 }
 
+enum SegmentSource<'a> {
+    Manifests {
+        old: &'a Manifest,
+        new: &'a Manifest,
+        chunks: &'a HashMap<ChunkHash, Vec<u8>>,
+    },
+    Draft {
+        old: &'a Manifest,
+        draft_text: &'a str,
+        chunks: &'a HashMap<ChunkHash, Vec<u8>>,
+    },
+}
+
+#[derive(Debug)]
+enum TrailingPartialRead {
+    AtLineBreak,
+    Partial {
+        text: String,
+        old_entries_start: usize,
+        new_entries_start: usize,
+    },
+    UnloadedChunk,
+}
+
+#[derive(Debug)]
+enum PrefixLineRead {
+    Available {
+        text: String,
+        hit_line_break: bool,
+        old_entries_end: usize,
+        new_entries_end: usize,
+    },
+    UnloadedChunk,
+}
+
+impl<'a> SegmentSource<'a> {
+    fn validate_segment(&self, seg: &PlanSegment) -> Result<(), CoreError> {
+        let (old_entry_range, new_entry_range, new_byte_range) = match seg {
+            PlanSegment::Unchanged {
+                old_entry_range,
+                new_entry_range,
+                new_byte_range,
+                ..
+            }
+            | PlanSegment::Changed {
+                old_entry_range,
+                new_entry_range,
+                new_byte_range,
+                ..
+            } => (old_entry_range, new_entry_range, new_byte_range),
+        };
+        match self {
+            SegmentSource::Manifests { old, new, .. } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                validate_entry_range("new", new_entry_range, new.entries.len())?;
+            }
+            SegmentSource::Draft {
+                old, draft_text, ..
+            } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                let _ = slice_draft_text(draft_text, new_byte_range)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn assemble_changed(&self, seg: &PlanSegment) -> Result<(String, String), CoreError> {
+        let PlanSegment::Changed {
+            old_entry_range,
+            new_entry_range,
+            new_byte_range,
+            ..
+        } = seg
+        else {
+            return Err(CoreError::InvalidDiffPlan(
+                "expected changed segment".to_string(),
+            ));
+        };
+        match self {
+            SegmentSource::Manifests { old, new, chunks } => {
+                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
+                let new_text = assemble_slice(new, new_entry_range.clone(), chunks)?;
+                Ok((old_text, new_text))
+            }
+            SegmentSource::Draft {
+                old,
+                draft_text,
+                chunks,
+            } => {
+                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
+                let new_text = slice_draft_text(draft_text, new_byte_range)?.to_string();
+                Ok((old_text, new_text))
+            }
+        }
+    }
+
+    fn count_unchanged_remaining_breaks(
+        &self,
+        seg: &PlanSegment,
+        skip_bytes: usize,
+    ) -> Result<Option<usize>, CoreError> {
+        let PlanSegment::Unchanged {
+            old_entry_range,
+            new_entry_range,
+            new_byte_range,
+            ..
+        } = seg
+        else {
+            return Ok(Some(0));
+        };
+        match self {
+            SegmentSource::Draft { draft_text, .. } => {
+                let slice = slice_draft_text(draft_text, new_byte_range)?;
+                if skip_bytes >= slice.len() {
+                    return Ok(Some(0));
+                }
+                Ok(Some(count_line_breaks(&slice[skip_bytes..])))
+            }
+            SegmentSource::Manifests { old, new, chunks } => count_unchanged_pair_line_breaks(
+                old,
+                old_entry_range.clone(),
+                new,
+                new_entry_range.clone(),
+                chunks,
+                skip_bytes,
+            ),
+        }
+    }
+
+    fn read_unchanged_trailing_partial(
+        &self,
+        seg: &PlanSegment,
+        skip_bytes: usize,
+    ) -> Result<TrailingPartialRead, CoreError> {
+        let PlanSegment::Unchanged {
+            old_entry_range,
+            new_entry_range,
+            new_byte_range,
+            ..
+        } = seg
+        else {
+            return Ok(TrailingPartialRead::AtLineBreak);
+        };
+        match self {
+            SegmentSource::Draft {
+                old, draft_text, ..
+            } => {
+                let slice = slice_draft_text(draft_text, new_byte_range)?;
+                if skip_bytes >= slice.len() {
+                    return Ok(TrailingPartialRead::AtLineBreak);
+                }
+                let rem = &slice[skip_bytes..];
+                if has_line_ending(rem) {
+                    return Ok(TrailingPartialRead::AtLineBreak);
+                }
+                let partial = trailing_after_last_line_break(rem);
+                let partial_start_in_seg = slice.len() - partial.len();
+                let old_entries_start = entry_start_for_offset(
+                    &old.entries[old_entry_range.clone()],
+                    old_entry_range.start,
+                    partial_start_in_seg,
+                );
+                Ok(TrailingPartialRead::Partial {
+                    text: partial.to_string(),
+                    old_entries_start,
+                    new_entries_start: new_entry_range.start,
+                })
+            }
+            SegmentSource::Manifests { old, new, chunks } => {
+                read_manifests_trailing_partial(
+                    old,
+                    old_entry_range.clone(),
+                    new,
+                    new_entry_range.clone(),
+                    chunks,
+                    skip_bytes,
+                )
+            }
+        }
+    }
+
+    fn read_unchanged_prefix_line(
+        &self,
+        seg: &PlanSegment,
+        skip_bytes: usize,
+    ) -> Result<PrefixLineRead, CoreError> {
+        let PlanSegment::Unchanged {
+            old_entry_range,
+            new_entry_range,
+            new_byte_range,
+            ..
+        } = seg
+        else {
+            return Ok(PrefixLineRead::Available {
+                text: String::new(),
+                hit_line_break: false,
+                old_entries_end: 0,
+                new_entries_end: 0,
+            });
+        };
+        match self {
+            SegmentSource::Draft {
+                old, draft_text, ..
+            } => {
+                let slice = slice_draft_text(draft_text, new_byte_range)?;
+                if skip_bytes >= slice.len() {
+                    return Ok(PrefixLineRead::Available {
+                        text: String::new(),
+                        hit_line_break: false,
+                        old_entries_end: old_entry_range.start,
+                        new_entries_end: new_entry_range.start,
+                    });
+                }
+                let rem = &slice[skip_bytes..];
+                let (len, hit_line_break) = first_line_len(rem);
+                let end_offset = skip_bytes + len;
+                let old_entries_end = entry_end_for_offset(
+                    &old.entries[old_entry_range.clone()],
+                    old_entry_range.start,
+                    end_offset,
+                );
+                Ok(PrefixLineRead::Available {
+                    text: rem[..len].to_string(),
+                    hit_line_break,
+                    old_entries_end,
+                    new_entries_end: new_entry_range.end,
+                })
+            }
+            SegmentSource::Manifests { old, new, chunks } => read_manifests_prefix_line(
+                old,
+                old_entry_range.clone(),
+                new,
+                new_entry_range.clone(),
+                chunks,
+                skip_bytes,
+            ),
+        }
+    }
+}
+
+fn execute_segments(
+    source: &SegmentSource<'_>,
+    plan: &DiffPlan,
+    options: &DiffOptions,
+) -> Result<(Vec<DiffHunk>, usize, usize), CoreError> {
+    let mut hunks = Vec::new();
+    let mut added_lines = 0usize;
+    let mut deleted_lines = 0usize;
+    let mut base_old_breaks: Option<usize> = Some(0);
+    let mut base_new_breaks: Option<usize> = Some(0);
+
+    let mut unchanged_consumed_bytes: usize = 0;
+    let mut prev_unchanged: Option<(usize, usize)> = None;
+
+    let mut seg_idx = 0usize;
+    while seg_idx < plan.segments.len() {
+        let seg = &plan.segments[seg_idx];
+        source.validate_segment(seg)?;
+
+        match seg {
+            PlanSegment::Unchanged { .. } => {
+                let skip = unchanged_consumed_bytes;
+                unchanged_consumed_bytes = 0;
+
+                if base_old_breaks.is_some() || base_new_breaks.is_some() {
+                    match source.count_unchanged_remaining_breaks(seg, skip)? {
+                        Some(n) => {
+                            if let Some(ref mut v) = base_old_breaks {
+                                *v += n;
+                            }
+                            if let Some(ref mut v) = base_new_breaks {
+                                *v += n;
+                            }
+                        }
+                        None => {
+                            base_old_breaks = None;
+                            base_new_breaks = None;
+                        }
+                    }
+                }
+                prev_unchanged = Some((seg_idx, skip));
+                seg_idx += 1;
+            }
+            PlanSegment::Changed {
+                old_entry_range,
+                new_entry_range,
+                old_byte_range,
+                new_byte_range,
+            } => {
+                let (mut old_text, mut new_text) = source.assemble_changed(seg)?;
+                let mut old_er = old_entry_range.clone();
+                let mut new_er = new_entry_range.clone();
+                let mut old_br = old_byte_range.clone();
+                let mut new_br = new_byte_range.clone();
+
+                // 1. Resolve leading mid-line boundary from immediately preceding unchanged segment.
+                if let Some((prev_idx, prev_skip)) = prev_unchanged.take() {
+                    match source
+                        .read_unchanged_trailing_partial(&plan.segments[prev_idx], prev_skip)?
+                    {
+                        TrailingPartialRead::AtLineBreak => {}
+                        TrailingPartialRead::Partial {
+                            text: prefix,
+                            old_entries_start,
+                            new_entries_start,
+                        } => {
+                            if !prefix.is_empty() {
+                                let plen = prefix.len() as u64;
+                                old_text.insert_str(0, &prefix);
+                                new_text.insert_str(0, &prefix);
+                                old_br.start = old_br.start.saturating_sub(plen);
+                                new_br.start = new_br.start.saturating_sub(plen);
+                                old_er.start = old_er.start.min(old_entries_start);
+                                new_er.start = new_er.start.min(new_entries_start);
+                            }
+                        }
+                        TrailingPartialRead::UnloadedChunk => {
+                            base_old_breaks = None;
+                            base_new_breaks = None;
+                        }
+                    }
+                }
+
+                // 2. Resolve trailing mid-line boundary from following unchanged segment(s)
+                //    without loading any unloaded unchanged chunks.
+                let mut unresolved_end_mid_line = false;
+                while segment_ends_mid_line(&old_text, &new_text)
+                    && seg_idx + 1 < plan.segments.len()
+                {
+                    let next_seg = &plan.segments[seg_idx + 1];
+                    source.validate_segment(next_seg)?;
+
+                    match next_seg {
+                        PlanSegment::Unchanged { .. } => {
+                            match source.read_unchanged_prefix_line(next_seg, 0)? {
+                                PrefixLineRead::Available {
+                                    text: suffix,
+                                    hit_line_break,
+                                    old_entries_end,
+                                    new_entries_end,
+                                } => {
+                                    let slen = suffix.len() as u64;
+                                    old_text.push_str(&suffix);
+                                    new_text.push_str(&suffix);
+                                    old_br.end += slen;
+                                    new_br.end += slen;
+                                    old_er.end = old_er.end.max(old_entries_end);
+                                    new_er.end = new_er.end.max(new_entries_end);
+
+                                    if hit_line_break || seg_idx + 2 >= plan.segments.len() {
+                                        unchanged_consumed_bytes = suffix.len();
+                                        break;
+                                    }
+
+                                    // Entire unchanged segment had no line break and another segment
+                                    // follows on the same line: coalesce with the next changed segment.
+                                    let after_seg = &plan.segments[seg_idx + 2];
+                                    source.validate_segment(after_seg)?;
+                                    if let PlanSegment::Changed {
+                                        old_entry_range: a_oer,
+                                        new_entry_range: a_ner,
+                                        old_byte_range: a_obr,
+                                        new_byte_range: a_nbr,
+                                    } = after_seg
+                                    {
+                                        let (a_old, a_new) = source.assemble_changed(after_seg)?;
+                                        old_text.push_str(&a_old);
+                                        new_text.push_str(&a_new);
+                                        old_br.end = a_obr.end;
+                                        new_br.end = a_nbr.end;
+                                        old_er.end = a_oer.end;
+                                        new_er.end = a_ner.end;
+                                        seg_idx += 2;
+                                    } else {
+                                        unchanged_consumed_bytes = suffix.len();
+                                        break;
+                                    }
+                                }
+                                PrefixLineRead::UnloadedChunk => {
+                                    unresolved_end_mid_line = true;
+                                    break;
+                                }
+                            }
+                        }
+                        PlanSegment::Changed {
+                            old_entry_range: a_oer,
+                            new_entry_range: a_ner,
+                            old_byte_range: a_obr,
+                            new_byte_range: a_nbr,
+                        } => {
+                            let (a_old, a_new) = source.assemble_changed(next_seg)?;
+                            old_text.push_str(&a_old);
+                            new_text.push_str(&a_new);
+                            old_br.end = a_obr.end;
+                            new_br.end = a_nbr.end;
+                            old_er.end = a_oer.end;
+                            new_er.end = a_ner.end;
+                            seg_idx += 1;
+                        }
+                    }
+                }
+
+                diff_changed_segment(
+                    &old_text,
+                    &new_text,
+                    old_er,
+                    new_er,
+                    old_br,
+                    new_br,
+                    base_old_breaks,
+                    base_new_breaks,
+                    unresolved_end_mid_line,
+                    options,
+                    &mut hunks,
+                    &mut added_lines,
+                    &mut deleted_lines,
+                );
+
+                if let Some(ref mut v) = base_old_breaks {
+                    *v += count_line_breaks(&old_text);
+                }
+                if let Some(ref mut v) = base_new_breaks {
+                    *v += count_line_breaks(&new_text);
+                }
+
+                seg_idx += 1;
+            }
+        }
+    }
+
+    Ok((hunks, added_lines, deleted_lines))
+}
+
+fn segment_ends_mid_line(old_text: &str, new_text: &str) -> bool {
+    let old_mid = !old_text.is_empty() && !has_line_ending(old_text);
+    let new_mid = !new_text.is_empty() && !has_line_ending(new_text);
+    old_mid || new_mid
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diff_changed_segment(
     old_text: &str,
@@ -696,19 +1029,24 @@ fn diff_changed_segment(
     new_entry_range: Range<usize>,
     old_byte_range: Range<u64>,
     new_byte_range: Range<u64>,
-    base_old_newlines: Option<usize>,
-    base_new_newlines: Option<usize>,
+    base_old_breaks: Option<usize>,
+    base_new_breaks: Option<usize>,
+    unresolved_end_mid_line: bool,
     options: &DiffOptions,
     hunks: &mut Vec<DiffHunk>,
     added_lines: &mut usize,
     deleted_lines: &mut usize,
 ) {
     let text_diff = TextDiff::from_lines(old_text, new_text);
+    let old_slice_count = text_diff.old_slices().len();
+    let new_slice_count = text_diff.new_slices().len();
     let old_line_offsets = compute_line_byte_offsets(old_byte_range.start, text_diff.old_slices());
     let new_line_offsets = compute_line_byte_offsets(new_byte_range.start, text_diff.new_slices());
 
+    // Clamp context radius so `similar::utils::group_diff_ops` can never overflow `radius * 2`.
+    let max_effective_radius = old_slice_count.max(new_slice_count).min(usize::MAX / 4);
     let groups: Vec<Vec<DiffOp>> = match options.context_lines {
-        Some(radius) => text_diff.grouped_ops(radius),
+        Some(radius) => text_diff.grouped_ops(radius.min(max_effective_radius)),
         None => {
             let ops = text_diff.ops();
             if ops.is_empty() {
@@ -718,6 +1056,9 @@ fn diff_changed_segment(
             }
         }
     };
+
+    let old_ends_mid = !old_text.is_empty() && !has_line_ending(old_text);
+    let new_ends_mid = !new_text.is_empty() && !has_line_ending(new_text);
 
     for group in groups {
         let Some(first) = group.first() else {
@@ -771,20 +1112,31 @@ fn diff_changed_segment(
         let old_line_count = old_line_end_idx - old_line_start_idx;
         let new_line_count = new_line_end_idx - new_line_start_idx;
 
-        let old_start_line = base_old_newlines.map(|base| {
-            if old_line_count == 0 {
-                base + old_line_start_idx
-            } else {
-                base + old_line_start_idx + 1
-            }
-        });
-        let new_start_line = base_new_newlines.map(|base| {
-            if new_line_count == 0 {
-                base + new_line_start_idx
-            } else {
-                base + new_line_start_idx + 1
-            }
-        });
+        let hunk_ends_mid_line = unresolved_end_mid_line
+            && ((old_ends_mid && old_line_end_idx == old_slice_count)
+                || (new_ends_mid && new_line_end_idx == new_slice_count));
+
+        // When a hunk ends on an unresolved mid-line boundary before a skipped chunk, fall back
+        // to exact byte coordinates instead of emitting misleading line-based @@ -L,0 +L,1 @@.
+        let (old_start_line, new_start_line) = if hunk_ends_mid_line {
+            (None, None)
+        } else {
+            let old_start = base_old_breaks.map(|base| {
+                if old_line_count == 0 {
+                    base + old_line_start_idx
+                } else {
+                    base + old_line_start_idx + 1
+                }
+            });
+            let new_start = base_new_breaks.map(|base| {
+                if new_line_count == 0 {
+                    base + new_line_start_idx
+                } else {
+                    base + new_line_start_idx + 1
+                }
+            });
+            (old_start, new_start)
+        };
 
         hunks.push(DiffHunk {
             old_entry_range: old_entry_range.clone(),
@@ -797,6 +1149,7 @@ fn diff_changed_segment(
             old_line_count,
             new_start_line,
             new_line_count,
+            ends_mid_line: hunk_ends_mid_line,
             lines,
         });
     }
@@ -1029,17 +1382,88 @@ fn is_cjk_char(c: char) -> bool {
     )
 }
 
+/// Split a single line into `(body, line_ending)` consistently with `similar::TextDiff::from_lines`,
+/// which recognizes CRLF (`\r\n`), LF (`\n`), and standalone CR (`\r`).
 fn split_line_ending(line: &str) -> (&str, &str) {
     if let Some(body) = line.strip_suffix("\r\n") {
         (body, "\r\n")
     } else if let Some(body) = line.strip_suffix('\n') {
         (body, "\n")
+    } else if let Some(body) = line.strip_suffix('\r') {
+        (body, "\r")
     } else {
         (line, "")
     }
 }
 
-fn render_inline_marked_line(line: &str, spans: &[InlineSpan], out: &mut String) {
+fn has_line_ending(text: &str) -> bool {
+    text.ends_with('\n') || text.ends_with('\r')
+}
+
+/// Count line breaks (`\r\n`, `\n`, or standalone `\r`) matching `similar::TextDiff::from_lines`.
+fn count_line_breaks(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                count += 1;
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                count += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    count
+}
+
+/// Return `(byte_len, hit_line_break)` for the first line in `text` (including its line ending).
+fn first_line_len(text: &str) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    return (i + 2, true);
+                }
+                return (i + 1, true);
+            }
+            b'\n' => return (i + 1, true),
+            _ => i += 1,
+        }
+    }
+    (bytes.len(), false)
+}
+
+/// Return the trailing slice after the last `\n` or `\r` in `text`.
+fn trailing_after_last_line_break(text: &str) -> &str {
+    match text.rfind(|c| c == '\n' || c == '\r') {
+        Some(idx) => &text[idx + 1..],
+        None => text,
+    }
+}
+
+fn render_plain_line(line: &str, suppress_no_newline: bool, out: &mut String) {
+    let (body, nl) = split_line_ending(line);
+    out.push_str(body);
+    render_line_ending(nl, suppress_no_newline, out);
+}
+
+fn render_inline_marked_line(
+    line: &str,
+    spans: &[InlineSpan],
+    suppress_no_newline: bool,
+    out: &mut String,
+) {
     let (body, nl) = split_line_ending(line);
     let body_len = body.len();
 
@@ -1065,82 +1489,303 @@ fn render_inline_marked_line(line: &str, spans: &[InlineSpan], out: &mut String)
         }
     }
 
-    if nl.is_empty() {
-        out.push('\n');
-        out.push_str("\\ No newline at end of file\n");
-    } else {
-        out.push_str(nl);
+    render_line_ending(nl, suppress_no_newline, out);
+}
+
+fn render_line_ending(nl: &str, suppress_no_newline: bool, out: &mut String) {
+    match nl {
+        "\n" => out.push('\n'),
+        "\r\n" => out.push_str("\r\n"),
+        "\r" => {
+            // Preserve CR while keeping unified diff lines newline-terminated, and do not
+            // emit a spurious "No newline at end of file" marker.
+            out.push_str("\r\n");
+        }
+        _ => {
+            out.push('\n');
+            if !suppress_no_newline {
+                out.push_str("\\ No newline at end of file\n");
+            }
+        }
     }
 }
 
-fn count_newlines(text: &str) -> usize {
-    text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+fn resolve_pair_entry_text<'a>(
+    alg: HashAlg,
+    old_entry: &'a ManifestEntry,
+    new_entry: &'a ManifestEntry,
+    chunks: &'a HashMap<ChunkHash, Vec<u8>>,
+) -> Result<Option<&'a str>, CoreError> {
+    match (old_entry, new_entry) {
+        (ManifestEntry::Inline { text }, _) | (_, ManifestEntry::Inline { text }) => {
+            Ok(Some(text.as_str()))
+        }
+        (ManifestEntry::Chunk { hash, size }, _) => {
+            if let Some(bytes) = chunks.get(hash) {
+                Ok(Some(verify_chunk(alg, hash, *size, bytes)?))
+            } else {
+                Ok(None)
+            }
+        }
+        (ManifestEntry::Tree { .. }, _) => Err(CoreError::UnsupportedEntryType("tree")),
+    }
 }
 
-fn count_unchanged_pair_newlines(
+fn resolve_single_entry_text<'a>(
+    alg: HashAlg,
+    entry: &'a ManifestEntry,
+    chunks: &'a HashMap<ChunkHash, Vec<u8>>,
+) -> Result<Option<&'a str>, CoreError> {
+    match entry {
+        ManifestEntry::Inline { text } => Ok(Some(text.as_str())),
+        ManifestEntry::Chunk { hash, size } => {
+            if let Some(bytes) = chunks.get(hash) {
+                Ok(Some(verify_chunk(alg, hash, *size, bytes)?))
+            } else {
+                Ok(None)
+            }
+        }
+        ManifestEntry::Tree { .. } => Err(CoreError::UnsupportedEntryType("tree")),
+    }
+}
+
+fn count_unchanged_pair_line_breaks(
     old: &Manifest,
     old_range: Range<usize>,
     new: &Manifest,
     new_range: Range<usize>,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
+    skip_bytes: usize,
 ) -> Result<Option<usize>, CoreError> {
     if old_range.len() == new_range.len() {
         let mut total = 0usize;
+        let mut remaining_skip = skip_bytes;
+        let mut prev_ended_cr = false;
         for (old_entry, new_entry) in old.entries[old_range]
             .iter()
             .zip(new.entries[new_range].iter())
         {
-            match (old_entry, new_entry) {
-                (ManifestEntry::Inline { text }, _) | (_, ManifestEntry::Inline { text }) => {
-                    total += count_newlines(text);
-                }
-                (ManifestEntry::Chunk { hash, size }, _) => {
-                    if let Some(bytes) = chunks.get(hash) {
-                        let verified = verify_chunk(old.hash_alg, hash, *size, bytes)?;
-                        total += count_newlines(verified);
-                    } else {
-                        return Ok(None);
-                    }
-                }
-                (ManifestEntry::Tree { .. }, _) => {
-                    return Err(CoreError::UnsupportedEntryType("tree"));
-                }
+            let elen = old_entry.byte_len() as usize;
+            if remaining_skip >= elen {
+                remaining_skip -= elen;
+                continue;
             }
+            let Some(text) = resolve_pair_entry_text(old.hash_alg, old_entry, new_entry, chunks)?
+            else {
+                return Ok(None);
+            };
+            let slice = &text[remaining_skip..];
+            remaining_skip = 0;
+            if prev_ended_cr && slice.starts_with('\n') {
+                total += count_line_breaks(&slice[1..]);
+            } else {
+                total += count_line_breaks(slice);
+            }
+            prev_ended_cr = slice.ends_with('\r');
         }
         Ok(Some(total))
     } else {
-        // Fast-path identical full document with different entry counts (e.g. different chunking
-        // thresholds): try counting via `old` first, then fall back to `new`.
-        if let Some(n) = try_count_entries_newlines(old, old_range, chunks)? {
+        if let Some(n) = try_count_entries_line_breaks(old, old_range, chunks, skip_bytes)? {
             return Ok(Some(n));
         }
-        try_count_entries_newlines(new, new_range, chunks)
+        try_count_entries_line_breaks(new, new_range, chunks, skip_bytes)
     }
 }
 
-fn try_count_entries_newlines(
+fn try_count_entries_line_breaks(
     manifest: &Manifest,
     range: Range<usize>,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
+    skip_bytes: usize,
 ) -> Result<Option<usize>, CoreError> {
     let mut total = 0usize;
+    let mut remaining_skip = skip_bytes;
+    let mut prev_ended_cr = false;
     for entry in &manifest.entries[range] {
-        match entry {
-            ManifestEntry::Inline { text } => total += count_newlines(text),
-            ManifestEntry::Chunk { hash, size } => {
-                if let Some(bytes) = chunks.get(hash) {
-                    let verified = verify_chunk(manifest.hash_alg, hash, *size, bytes)?;
-                    total += count_newlines(verified);
-                } else {
-                    return Ok(None);
-                }
-            }
-            ManifestEntry::Tree { .. } => {
-                return Err(CoreError::UnsupportedEntryType("tree"));
-            }
+        let elen = entry.byte_len() as usize;
+        if remaining_skip >= elen {
+            remaining_skip -= elen;
+            continue;
         }
+        let Some(text) = resolve_single_entry_text(manifest.hash_alg, entry, chunks)? else {
+            return Ok(None);
+        };
+        let slice = &text[remaining_skip..];
+        remaining_skip = 0;
+        if prev_ended_cr && slice.starts_with('\n') {
+            total += count_line_breaks(&slice[1..]);
+        } else {
+            total += count_line_breaks(slice);
+        }
+        prev_ended_cr = slice.ends_with('\r');
     }
     Ok(Some(total))
+}
+
+fn read_manifests_trailing_partial(
+    old: &Manifest,
+    old_range: Range<usize>,
+    new: &Manifest,
+    new_range: Range<usize>,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+    skip_bytes: usize,
+) -> Result<TrailingPartialRead, CoreError> {
+    if old_range.len() == new_range.len() {
+        let seg_total: usize = old.entries[old_range.clone()]
+            .iter()
+            .map(|e| e.byte_len() as usize)
+            .sum();
+        if skip_bytes >= seg_total {
+            return Ok(TrailingPartialRead::AtLineBreak);
+        }
+
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur_end = seg_total;
+        let mut start_offset = old_range.len();
+
+        for idx in (0..old_range.len()).rev() {
+            let old_e = &old.entries[old_range.start + idx];
+            let new_e = &new.entries[new_range.start + idx];
+            let elen = old_e.byte_len() as usize;
+            let entry_start = cur_end - elen;
+
+            let Some(text) = resolve_pair_entry_text(old.hash_alg, old_e, new_e, chunks)? else {
+                return Ok(TrailingPartialRead::UnloadedChunk);
+            };
+            let local_start = skip_bytes.saturating_sub(entry_start);
+            let slice = &text[local_start..];
+            if slice.is_empty() {
+                cur_end = entry_start;
+                if cur_end <= skip_bytes {
+                    break;
+                }
+                continue;
+            }
+            if parts.is_empty() && has_line_ending(slice) {
+                return Ok(TrailingPartialRead::AtLineBreak);
+            }
+            start_offset = idx;
+            if let Some(pos) = slice.rfind(|c| c == '\n' || c == '\r') {
+                parts.push(&slice[pos + 1..]);
+                break;
+            }
+            parts.push(slice);
+            cur_end = entry_start;
+            if cur_end <= skip_bytes {
+                break;
+            }
+        }
+
+        if parts.is_empty() {
+            return Ok(TrailingPartialRead::AtLineBreak);
+        }
+        parts.reverse();
+        let text: String = parts.concat();
+        if text.is_empty() {
+            return Ok(TrailingPartialRead::AtLineBreak);
+        }
+        Ok(TrailingPartialRead::Partial {
+            text,
+            old_entries_start: old_range.start + start_offset,
+            new_entries_start: new_range.start + start_offset,
+        })
+    } else {
+        // Different entry counts (identical full-doc fast path) — only reached when no changes follow.
+        Ok(TrailingPartialRead::AtLineBreak)
+    }
+}
+
+fn read_manifests_prefix_line(
+    old: &Manifest,
+    old_range: Range<usize>,
+    new: &Manifest,
+    new_range: Range<usize>,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+    skip_bytes: usize,
+) -> Result<PrefixLineRead, CoreError> {
+    if old_range.len() == new_range.len() {
+        let mut out = String::new();
+        let mut remaining_skip = skip_bytes;
+        let mut last_touched_idx: Option<usize> = None;
+
+        for idx in 0..old_range.len() {
+            let old_e = &old.entries[old_range.start + idx];
+            let new_e = &new.entries[new_range.start + idx];
+            let elen = old_e.byte_len() as usize;
+            if remaining_skip >= elen {
+                remaining_skip -= elen;
+                continue;
+            }
+            let Some(text) = resolve_pair_entry_text(old.hash_alg, old_e, new_e, chunks)? else {
+                return Ok(PrefixLineRead::UnloadedChunk);
+            };
+            let slice = &text[remaining_skip..];
+            remaining_skip = 0;
+            last_touched_idx = Some(idx);
+
+            let (len, hit_break) = first_line_len(slice);
+            out.push_str(&slice[..len]);
+            if hit_break {
+                // If line break was a standalone CR at the very end of this entry, peek next
+                // entry so a split CRLF is kept intact.
+                if out.ends_with('\r') && len == slice.len() && idx + 1 < old_range.len() {
+                    let next_old = &old.entries[old_range.start + idx + 1];
+                    let next_new = &new.entries[new_range.start + idx + 1];
+                    if let Some(next_text) =
+                        resolve_pair_entry_text(old.hash_alg, next_old, next_new, chunks)?
+                    {
+                        if next_text.starts_with('\n') {
+                            out.push('\n');
+                            last_touched_idx = Some(idx + 1);
+                        }
+                    }
+                }
+                let end_idx = last_touched_idx.map(|i| i + 1).unwrap_or(0);
+                return Ok(PrefixLineRead::Available {
+                    text: out,
+                    hit_line_break: true,
+                    old_entries_end: old_range.start + end_idx,
+                    new_entries_end: new_range.start + end_idx,
+                });
+            }
+        }
+
+        let end_idx = last_touched_idx.map(|i| i + 1).unwrap_or(0);
+        Ok(PrefixLineRead::Available {
+            text: out,
+            hit_line_break: false,
+            old_entries_end: old_range.start + end_idx,
+            new_entries_end: new_range.start + end_idx,
+        })
+    } else {
+        Ok(PrefixLineRead::UnloadedChunk)
+    }
+}
+
+fn entry_start_for_offset(entries: &[ManifestEntry], base_index: usize, offset: usize) -> usize {
+    let mut acc = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let next = acc + entry.byte_len() as usize;
+        if offset < next {
+            return base_index + idx;
+        }
+        acc = next;
+    }
+    base_index + entries.len()
+}
+
+fn entry_end_for_offset(entries: &[ManifestEntry], base_index: usize, end_offset: usize) -> usize {
+    if end_offset == 0 {
+        return base_index;
+    }
+    let mut acc = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        acc += entry.byte_len() as usize;
+        if acc >= end_offset {
+            return base_index + idx + 1;
+        }
+    }
+    base_index + entries.len()
 }
 
 fn validate_entry_range(
