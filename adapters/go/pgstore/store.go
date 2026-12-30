@@ -5,6 +5,7 @@
 package pgstore
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -270,13 +271,25 @@ func (t *TxStore) PutChunks(ctx context.Context, scopeID string, chunks []textca
 		if err != nil {
 			return 0, err
 		}
-		for _, c := range normalized {
-			if _, ok := stored[c.Hash]; !ok {
-				return 0, fmt.Errorf("%w: %s", textcas.ErrMissingChunk, c.Hash)
-			}
+		if err := compareReadback(normalized, stored); err != nil {
+			return 0, err
 		}
 	}
 	return written, nil
+}
+
+// GetChunks verified the fresh rows. Compare them to the caller's actual payloads.
+func compareReadback(incoming []textcas.ChunkPayload, stored map[string][]byte) error {
+	for _, c := range incoming {
+		body, ok := stored[c.Hash]
+		if !ok {
+			return fmt.Errorf("%w: %s", textcas.ErrMissingChunk, c.Hash)
+		}
+		if !bytes.Equal(body, c.Bytes) {
+			return fmt.Errorf("%w: conflicting plaintext for %s", textcas.ErrHashMismatch, c.Hash)
+		}
+	}
+	return nil
 }
 
 // GetChunks fetches and cryptographically verifies chunks within scopeID.
@@ -475,7 +488,7 @@ func (t *TxStore) resolveChunks(
 	}
 }
 
-func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next int64) (*textcas.Manifest, error) {
+func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next int64, incoming []textcas.ChunkPayload) (*textcas.Manifest, error) {
 	var parent *uint64
 	var parentArg any
 	if next > 1 {
@@ -500,6 +513,9 @@ func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next 
 		return textcas.MissingChunks(m, bodies)
 	})
 	if err != nil {
+		return nil, err
+	}
+	if err := compareReadback(incoming, chunks); err != nil {
 		return nil, err
 	}
 	if _, err := textcas.VerifyManifestIntegrity(m, chunks); err != nil {
@@ -583,8 +599,12 @@ func (t *TxStore) SaveVersion(ctx context.Context, scopeID, docID, text string, 
 			if err != nil {
 				return nil, err
 			}
-			if _, err := textcas.VerifyManifestIntegrity(latest, stored); err != nil {
+			previous, err := textcas.ReconstructText(latest, stored)
+			if err != nil {
 				return nil, err
+			}
+			if previous != text {
+				return nil, fmt.Errorf("%w: conflicting plaintext on unchanged save", textcas.ErrContentHashMismatch)
 			}
 			return &SaveResult{
 				Manifest:      latest,
@@ -611,7 +631,7 @@ func (t *TxStore) SaveVersion(ctx context.Context, scopeID, docID, text string, 
 		ContentHash: chunked.ContentHash,
 		Entries:     chunked.Entries,
 	}
-	saved, err := t.insertManifest(ctx, m, next)
+	saved, err := t.insertManifest(ctx, m, next, chunked.Chunks)
 	if err != nil {
 		return nil, err
 	}
@@ -659,7 +679,7 @@ func (t *TxStore) Restore(ctx context.Context, scopeID, docID string, targetVers
 		ContentHash:  src.ContentHash,
 		Entries:      src.Entries,
 	}
-	return t.insertManifest(ctx, m, next)
+	return t.insertManifest(ctx, m, next, nil)
 }
 
 // GetManifest returns the specified version manifest, or nil if not found.
