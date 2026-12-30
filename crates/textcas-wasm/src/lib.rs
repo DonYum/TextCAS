@@ -30,6 +30,7 @@ export type ChunkStrategy =
 
 export interface ChunkConfig {
   inline_threshold?: number;
+  max_chunk_bytes?: number | null;
   strategy?: ChunkStrategy;
   hash_alg?: HashAlg;
 }
@@ -229,6 +230,8 @@ struct ChunkConfigInput {
     #[serde(default)]
     inline_threshold: Option<usize>,
     #[serde(default)]
+    max_chunk_bytes: Option<usize>,
+    #[serde(default)]
     strategy: Option<String>,
     #[serde(default)]
     hash_alg: Option<HashAlg>,
@@ -270,6 +273,7 @@ fn parse_chunk_config_input(input: ChunkConfigInput) -> Result<ChunkConfig, Stri
     };
     Ok(ChunkConfig {
         inline_threshold: input.inline_threshold.unwrap_or(DEFAULT_INLINE_THRESHOLD),
+        max_chunk_bytes: input.max_chunk_bytes,
         strategy,
         hash_alg: input.hash_alg.unwrap_or(HashAlg::Sha256),
     })
@@ -281,6 +285,7 @@ fn core_error_code(err: &CoreError) -> &'static str {
         CoreError::InvalidHash(_) => "invalid_hash",
         CoreError::UnsupportedSchema(_) => "unsupported_schema",
         CoreError::UnsupportedEntryType(_) => "unsupported_entry_type",
+        CoreError::InvalidTree(_) => "invalid_tree",
         CoreError::InvalidVersion(_) => "invalid_version",
         CoreError::InvalidParentVersion { .. } => "invalid_parent_version",
         CoreError::InvalidRestoredFrom { .. } => "invalid_restored_from",
@@ -579,15 +584,18 @@ mod tests {
 
         let para_cfg = parse_chunk_config_input(ChunkConfigInput {
             inline_threshold: Some(64),
+            max_chunk_bytes: Some(16384),
             strategy: Some("paragraph".to_string()),
             hash_alg: Some(HashAlg::Sha256),
         })
         .unwrap();
         assert_eq!(para_cfg.inline_threshold, 64);
+        assert_eq!(para_cfg.max_chunk_bytes, Some(16384));
         assert_eq!(para_cfg.strategy, ChunkStrategy::BlankLineParagraph);
 
         let alias_cfg = parse_chunk_config_input(ChunkConfigInput {
             inline_threshold: None,
+            max_chunk_bytes: None,
             strategy: Some("markdown_semantic".to_string()),
             hash_alg: None,
         })
@@ -596,6 +604,7 @@ mod tests {
 
         let err = parse_chunk_config_input(ChunkConfigInput {
             inline_threshold: None,
+            max_chunk_bytes: None,
             strategy: Some("unknown".to_string()),
             hash_alg: None,
         })

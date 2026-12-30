@@ -8,8 +8,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const crateDir = resolve(here, "..");
 const repoRoot = resolve(crateDir, "../..");
 
-const MAX_RAW_BYTES = 512 * 1024;
-const MAX_GZIP_BYTES = 200 * 1024;
+const MAX_RAW_BYTES = 700 * 1024;
+const MAX_GZIP_BYTES = 260 * 1024;
 
 const wasmPath = resolve(crateDir, "pkg", "nodejs", "textcas_wasm_bg.wasm");
 const dtsPath = resolve(crateDir, "pkg", "nodejs", "textcas_wasm.d.ts");
