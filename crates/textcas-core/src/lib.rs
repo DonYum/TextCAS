@@ -21,6 +21,7 @@ pub use diff::{
 pub use error::CoreError;
 pub use hash::{
     hash_bytes, hash_str, validate_identifier, validate_rfc3339_timestamp, ChunkHash, HashAlg,
+    StreamHasher,
 };
 pub use manifest::{Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION};
 pub use reconstruct::{

@@ -1,24 +1,38 @@
 //! PostgreSQL reference store. Install spec/postgres.sql before connecting.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, Pool};
 use textcas_core::{
-    tree::missing_chunks, validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash,
-    ChunkPayload, CoreError, HashAlg, Manifest, VersionSummary, SCHEMA_VERSION,
+    tree::{children as tree_children, missing_chunks},
+    validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash, ChunkPayload,
+    CoreError, HashAlg, Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION,
 };
 use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Transaction};
 
-use crate::time::utc_now_rfc3339;
-use crate::traits::AtomicWriter;
+use crate::time::{
+    sub_duration, system_time_to_unix_nanos, unix_nanos_to_system_time, utc_now_rfc3339,
+};
+use crate::traits::{
+    check_combined_version_continuity, AtomicGc, AtomicWriter, ChunkMaintenance, GcOptions,
+    GcReport, ImportManifestOutcome, ManifestMaintenance, StoredChunkMeta,
+};
 use crate::{
     ChunkStore, ChunkStoreStats, DocumentSummary, ManifestDraft, ManifestStore, SaveOptions,
     SaveResult, StoreError,
 };
 
+/// Dedicated PostgreSQL advisory-lock namespace ("TCGC") for scope-level writer/GC coordination.
+/// Writers take a shared lock on `(SCOPE_GC_LOCK_NS, hashtext(scope_id))` before any per-document
+/// lock; GC takes an exclusive lock on the same key across mark, strict tree validation, and sweep.
+const SCOPE_GC_LOCK_NS: i32 = 0x5443_4743;
+
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: Pool,
+    id: Arc<()>,
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -35,7 +49,10 @@ impl PostgresStore {
     }
 
     pub async fn from_pool(pool: Pool) -> Result<Self> {
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            id: Arc::new(()),
+        };
         let db = store.client().await?;
         let installed: bool = db
             .query_one(
@@ -54,12 +71,36 @@ impl PostgresStore {
         Ok(store)
     }
 
+    fn identity_string(&self) -> String {
+        format!("postgres:{:p}", Arc::as_ptr(&self.id))
+    }
+
     async fn client(&self) -> Result<deadpool_postgres::Client> {
         self.pool
             .get()
             .await
             .map_err(|e| StoreError::Internal(e.to_string()))
     }
+}
+
+async fn lock_scope_shared(tx: &Transaction<'_>, scope: &str) -> Result<()> {
+    validate_identifier("scope_id", scope)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))",
+        &[&SCOPE_GC_LOCK_NS, &scope],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn lock_scope_exclusive(tx: &Transaction<'_>, scope: &str) -> Result<()> {
+    validate_identifier("scope_id", scope)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        &[&SCOPE_GC_LOCK_NS, &scope],
+    )
+    .await?;
+    Ok(())
 }
 
 fn identity(scope: &str, doc: &str) -> Result<()> {
@@ -191,6 +232,10 @@ async fn write_chunks(
 
 #[async_trait]
 impl ChunkStore for PostgresStore {
+    fn storage_identity(&self) -> Option<String> {
+        Some(self.identity_string())
+    }
+
     async fn put_chunks(&self, scope: &str, chunks: &[ChunkPayload]) -> Result<usize> {
         self.put_with_encoding(scope, chunks, false).await
     }
@@ -206,6 +251,7 @@ impl ChunkStore for PostgresStore {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        lock_scope_shared(&tx, scope).await?;
         let count = write_chunks(&tx, scope, chunks, compress).await?;
         // A conflicting insert may have committed after the INSERT snapshot. Read in
         // a new statement and verify every reused body before publishing a version.
@@ -357,6 +403,7 @@ impl AtomicWriter for PostgresStore {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        lock_scope_shared(&tx, &draft.scope_id).await?;
         let next =
             lock_document(&tx, &draft.scope_id, &draft.doc_id, draft.expected_version).await?;
         if draft.skip_if_unchanged && next > 1 {
@@ -400,6 +447,7 @@ impl AtomicWriter for PostgresStore {
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
+        lock_scope_shared(&tx, scope).await?;
         let next = lock_document(&tx, scope, doc, opts.expected_version).await?;
         let m = fetch(&*tx, scope, doc, Some(target))
             .await?
@@ -432,6 +480,10 @@ impl AtomicWriter for PostgresStore {
 
 #[async_trait]
 impl ManifestStore for PostgresStore {
+    fn storage_identity(&self) -> Option<String> {
+        Some(self.identity_string())
+    }
+
     fn atomic_writer(&self) -> Option<&dyn AtomicWriter> {
         Some(self)
     }
@@ -516,5 +568,602 @@ impl ManifestStore for PostgresStore {
             });
         }
         Ok(docs)
+    }
+}
+
+#[async_trait]
+impl AtomicGc for PostgresStore {
+    async fn atomic_gc(&self, scope: &str, opts: GcOptions) -> Result<GcReport> {
+        validate_identifier("scope_id", scope)?;
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Exclusive scope lock serializes GC with all writers in `scope` across connections/processes
+        // without blocking writers in other scopes.
+        lock_scope_exclusive(&tx, scope).await?;
+
+        // Use PostgreSQL server clock so cutoff comparison against `textcas_chunks.created_at`
+        // has zero client-vs-database clock skew.
+        let db_now: SystemTime = tx
+            .query_one("SELECT clock_timestamp()", &[])
+            .await?
+            .try_get(0)?;
+        let db_now_unix = system_time_to_unix_nanos(db_now);
+        let cutoff = if opts.min_age.is_zero() {
+            None
+        } else {
+            Some(sub_duration(db_now_unix, opts.min_age))
+        };
+
+        // Mark: read every live manifest in `scope` under the exclusive scope lock.
+        let manifest_rows = tx
+            .query(
+                "SELECT doc_id, version, manifest::text
+                 FROM textcas_manifests
+                 WHERE scope_id = $1
+                 ORDER BY doc_id ASC, version ASC",
+                &[&scope],
+            )
+            .await?;
+        let scanned_manifests = manifest_rows.len() as u64;
+
+        let mut reachable: HashSet<ChunkHash> = HashSet::new();
+        let mut visited_trees: HashSet<ChunkHash> = HashSet::new();
+        let mut tree_queue: VecDeque<(HashAlg, ManifestEntry)> = VecDeque::new();
+
+        for row in manifest_rows {
+            let doc_id: String = row.try_get(0)?;
+            let version: i64 = row.try_get(1)?;
+            if version < 1 {
+                return Err(CoreError::InvalidVersion(0).into());
+            }
+            let raw: String = row.try_get(2)?;
+            let m: Manifest = serde_json::from_str(&raw).map_err(|e| {
+                StoreError::Integrity(format!(
+                    "corrupted manifest JSON for {}/{} v{}: {}",
+                    scope, doc_id, version, e
+                ))
+            })?;
+            m.validate_structure()?;
+            m.validate_identity(scope, &doc_id, Some(version as u64))?;
+            for entry in &m.entries {
+                match entry {
+                    ManifestEntry::Inline { .. } => {}
+                    ManifestEntry::Chunk { hash, .. } => {
+                        reachable.insert(hash.clone());
+                    }
+                    ManifestEntry::Tree { hash, .. } => {
+                        reachable.insert(hash.clone());
+                        if visited_trees.insert(hash.clone()) {
+                            tree_queue.push_back((m.hash_alg, entry.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strict tree traversal: abort with zero deletions if any tree node is missing or invalid.
+        while let Some((alg, tree_entry)) = tree_queue.pop_front() {
+            let ManifestEntry::Tree { ref hash, .. } = tree_entry else {
+                continue;
+            };
+            let fetched = read_chunks(&*tx, scope, std::slice::from_ref(hash)).await?;
+            let bytes = fetched
+                .get(hash)
+                .ok_or_else(|| StoreError::from(CoreError::MissingChunk { hash: hash.clone() }))?;
+            let children = tree_children(alg, &tree_entry, bytes)?;
+            for child in children {
+                match child {
+                    ManifestEntry::Inline { .. } => {}
+                    ManifestEntry::Chunk { hash, .. } => {
+                        reachable.insert(hash);
+                    }
+                    ManifestEntry::Tree { ref hash, .. } => {
+                        reachable.insert(hash.clone());
+                        if visited_trees.insert(hash.clone()) {
+                            tree_queue.push_back((alg, child));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Inspect chunks in `scope` under the same transaction & lock.
+        let chunk_rows = tx
+            .query(
+                "SELECT hash, size, created_at FROM textcas_chunks
+                 WHERE scope_id = $1 ORDER BY hash COLLATE \"C\" ASC",
+                &[&scope],
+            )
+            .await?;
+
+        let active_pins = crate::pins::active_pinned_hashes(scope);
+        let mut candidate_hashes: Vec<String> = Vec::new();
+        let mut candidate_bytes = 0u64;
+        for row in chunk_rows {
+            let hash_str: String = row.try_get(0)?;
+            let hash = ChunkHash::parse(hash_str.clone())?;
+            let size: i64 = row.try_get(1)?;
+            let created_at: SystemTime = row.try_get(2)?;
+            if reachable.contains(&hash) || active_pins.contains(&hash) {
+                continue;
+            }
+            if let Some(cut) = cutoff {
+                if system_time_to_unix_nanos(created_at) > cut {
+                    continue;
+                }
+            }
+            candidate_hashes.push(hash_str);
+            candidate_bytes += size.max(0) as u64;
+        }
+
+        let reachable_chunks = reachable.len() as u64;
+        if opts.dry_run || candidate_hashes.is_empty() {
+            tx.commit().await?;
+            return Ok(GcReport {
+                scanned_manifests,
+                reachable_chunks,
+                reclaimed_chunks: candidate_hashes.len() as u64,
+                reclaimed_bytes: candidate_bytes,
+                dry_run: opts.dry_run,
+            });
+        }
+
+        let deleted_rows = match cutoff {
+            Some(cut) => {
+                let cutoff_time = unix_nanos_to_system_time(cut);
+                tx.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
+                     RETURNING size",
+                    &[&scope, &candidate_hashes, &cutoff_time],
+                )
+                .await?
+            }
+            None => {
+                tx.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2)
+                     RETURNING size",
+                    &[&scope, &candidate_hashes],
+                )
+                .await?
+            }
+        };
+        let mut reclaimed_chunks = 0u64;
+        let mut reclaimed_bytes = 0u64;
+        for row in deleted_rows {
+            let size: i64 = row.try_get(0)?;
+            reclaimed_chunks += 1;
+            reclaimed_bytes += size.max(0) as u64;
+        }
+        tx.commit().await?;
+        Ok(GcReport {
+            scanned_manifests,
+            reachable_chunks,
+            reclaimed_chunks,
+            reclaimed_bytes,
+            dry_run: false,
+        })
+    }
+
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64)> {
+        validate_identifier("scope_id", target_scope)?;
+        let normalized = crate::normalize_chunks_for_write(chunks)?;
+        for m in manifests {
+            m.validate_structure()?;
+            m.validate_identity(target_scope, &m.doc_id, Some(m.version))?;
+        }
+
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Shared scope lock blocks concurrent GC on `target_scope` until ALL chunks and ALL
+        // manifests commit atomically, while allowing concurrent non-GC writers on other docs.
+        lock_scope_shared(&tx, target_scope).await?;
+
+        // Lock every target document in ascending `doc_id` order to avoid AB-BA deadlocks.
+        let mut incoming_by_doc: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for m in manifests {
+            incoming_by_doc
+                .entry(m.doc_id.as_str())
+                .or_default()
+                .push(m.version);
+        }
+        for (doc_id, inc) in &incoming_by_doc {
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                &[&target_scope, doc_id],
+            )
+            .await?;
+            let rows = tx
+                .query(
+                    "SELECT version FROM textcas_manifests
+                     WHERE scope_id = $1 AND doc_id = $2 ORDER BY version ASC",
+                    &[&target_scope, doc_id],
+                )
+                .await?;
+            let mut existing_vers = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v: i64 = row.try_get(0)?;
+                if v >= 1 {
+                    existing_vers.push(v as u64);
+                }
+            }
+            check_combined_version_continuity(target_scope, doc_id, &existing_vers, inc)?;
+        }
+
+        // Pre-flight conflict check before writing any chunks or manifests.
+        let mut existing_flags = Vec::with_capacity(manifests.len());
+        for m in manifests {
+            if let Some(existing) =
+                fetch(&*tx, &m.scope_id, &m.doc_id, Some(m.version)).await?
+            {
+                if existing != *m {
+                    return Err(StoreError::Integrity(format!(
+                        "import conflict: {}/{} v{} already exists with different content or metadata",
+                        m.scope_id, m.doc_id, m.version
+                    )));
+                }
+                existing_flags.push(true);
+            } else {
+                existing_flags.push(false);
+            }
+        }
+
+        // Write chunks in ascending hash order in bounded batches and verify any reused bodies.
+        let mut chunks_written = 0u64;
+        for batch in normalized.chunks(500) {
+            let inserted = write_chunks(&tx, target_scope, batch, compress).await?;
+            if inserted < batch.len() {
+                let hashes: Vec<_> = batch.iter().map(|c| c.hash.clone()).collect();
+                let stored = read_chunks(&*tx, target_scope, &hashes).await?;
+                for c in batch {
+                    if !stored.contains_key(&c.hash) {
+                        return Err(CoreError::MissingChunk {
+                            hash: c.hash.clone(),
+                        }
+                        .into());
+                    }
+                }
+            }
+            chunks_written += inserted as u64;
+        }
+
+        let mut inserted = 0u64;
+        let mut skipped = 0u64;
+        for (m, already_exists) in manifests.iter().zip(existing_flags.into_iter()) {
+            if already_exists {
+                skipped += 1;
+                continue;
+            }
+            let ver_i64 = bigint(m.version)?;
+            let parent_i64 = m.parent_version.map(bigint).transpose()?;
+            let restored_i64 = m.restored_from.map(bigint).transpose()?;
+            tx.execute(
+                "INSERT INTO textcas_manifests
+                 (scope_id, doc_id, version, parent_version, restored_from, manifest)
+                 VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)",
+                &[
+                    &m.scope_id,
+                    &m.doc_id,
+                    &ver_i64,
+                    &parent_i64,
+                    &restored_i64,
+                    &serde_json::to_string(m)?,
+                ],
+            )
+            .await?;
+            inserted += 1;
+        }
+
+        tx.commit().await?;
+        Ok((chunks_written, inserted, skipped))
+    }
+}
+
+#[async_trait]
+impl ManifestMaintenance for PostgresStore {
+    fn atomic_gc(&self) -> Option<&dyn AtomicGc> {
+        Some(self)
+    }
+
+    async fn delete_document_manifests(&self, scope: &str, doc: &str) -> Result<u64> {
+        identity(scope, doc)?;
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        lock_scope_shared(&tx, scope).await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&scope, &doc],
+        )
+        .await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM textcas_manifests WHERE scope_id = $1 AND doc_id = $2",
+                &[&scope, &doc],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn delete_scope_manifests(&self, scope: &str) -> Result<(u64, u64)> {
+        validate_identifier("scope_id", scope)?;
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        lock_scope_exclusive(&tx, scope).await?;
+        let row = tx
+            .query_one(
+                "SELECT COUNT(DISTINCT doc_id)::bigint, COUNT(*)::bigint
+                 FROM textcas_manifests WHERE scope_id = $1",
+                &[&scope],
+            )
+            .await?;
+        let docs: i64 = row.try_get(0)?;
+        let versions: i64 = row.try_get(1)?;
+        tx.execute(
+            "DELETE FROM textcas_manifests WHERE scope_id = $1",
+            &[&scope],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok((docs.max(0) as u64, versions.max(0) as u64))
+    }
+
+    async fn delete_manifest_versions(
+        &self,
+        scope: &str,
+        doc: &str,
+        versions: &[u64],
+    ) -> Result<u64> {
+        identity(scope, doc)?;
+        if versions.is_empty() {
+            return Ok(0);
+        }
+        let ver_i64: Vec<i64> = versions.iter().map(|&v| bigint(v)).collect::<Result<_>>()?;
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        lock_scope_shared(&tx, scope).await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&scope, &doc],
+        )
+        .await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM textcas_manifests
+                 WHERE scope_id = $1 AND doc_id = $2 AND version = ANY($3)",
+                &[&scope, &doc, &ver_i64],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn list_scope_manifests(&self, scope: &str) -> Result<Vec<Manifest>> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        let rows = db
+            .query(
+                "SELECT doc_id, version, manifest::text
+                 FROM textcas_manifests
+                 WHERE scope_id = $1
+                 ORDER BY doc_id ASC, version ASC",
+                &[&scope],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let doc_id: String = row.try_get(0)?;
+            let version: i64 = row.try_get(1)?;
+            if version < 1 {
+                return Err(CoreError::InvalidVersion(0).into());
+            }
+            let raw: String = row.try_get(2)?;
+            let m: Manifest = serde_json::from_str(&raw).map_err(|e| {
+                StoreError::Integrity(format!(
+                    "corrupted manifest JSON for {}/{} v{}: {}",
+                    scope, doc_id, version, e
+                ))
+            })?;
+            m.validate_structure()?;
+            m.validate_identity(scope, &doc_id, Some(version as u64))?;
+            out.push(m);
+        }
+        Ok(out)
+    }
+
+    async fn list_doc_manifests(&self, scope: &str, doc: &str) -> Result<Vec<Manifest>> {
+        identity(scope, doc)?;
+        let db = self.client().await?;
+        db.query(
+            "SELECT version, manifest::text FROM textcas_manifests
+             WHERE scope_id = $1 AND doc_id = $2 ORDER BY version ASC",
+            &[&scope, &doc],
+        )
+        .await?
+        .into_iter()
+        .map(|r| decode(r, scope, doc))
+        .collect()
+    }
+
+    async fn put_manifest_exact(&self, manifest: &Manifest) -> Result<ImportManifestOutcome> {
+        manifest.validate_structure()?;
+        let ver_i64 = bigint(manifest.version)?;
+        let parent_i64 = manifest.parent_version.map(bigint).transpose()?;
+        let restored_i64 = manifest.restored_from.map(bigint).transpose()?;
+
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        lock_scope_shared(&tx, &manifest.scope_id).await?;
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+            &[&manifest.scope_id, &manifest.doc_id],
+        )
+        .await?;
+
+        if let Some(existing) = fetch(
+            &*tx,
+            &manifest.scope_id,
+            &manifest.doc_id,
+            Some(manifest.version),
+        )
+        .await?
+        {
+            if existing == *manifest {
+                tx.commit().await?;
+                return Ok(ImportManifestOutcome::SkippedIdentical);
+            }
+            return Err(StoreError::Integrity(format!(
+                "import conflict: {}/{} v{} already exists with different content or metadata",
+                manifest.scope_id, manifest.doc_id, manifest.version
+            )));
+        }
+
+        // Verify all referenced chunks (including recursive tree nodes) exist and pass integrity
+        // before inserting manifest.
+        verify_stored(&*tx, manifest).await?;
+
+        tx.execute(
+            "INSERT INTO textcas_manifests
+             (scope_id, doc_id, version, parent_version, restored_from, manifest)
+             VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)",
+            &[
+                &manifest.scope_id,
+                &manifest.doc_id,
+                &ver_i64,
+                &parent_i64,
+                &restored_i64,
+                &serde_json::to_string(manifest)?,
+            ],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(ImportManifestOutcome::Inserted)
+    }
+}
+
+#[async_trait]
+impl ChunkMaintenance for PostgresStore {
+    async fn list_scope_chunks(&self, scope: &str) -> Result<Vec<StoredChunkMeta>> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        let rows = db
+            .query(
+                "SELECT hash, size, created_at FROM textcas_chunks
+                 WHERE scope_id = $1 ORDER BY hash COLLATE \"C\" ASC",
+                &[&scope],
+            )
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let hash = ChunkHash::parse(row.try_get::<_, String>(0)?)?;
+            let size: i64 = row.try_get(1)?;
+            let created_at: SystemTime = row.try_get(2)?;
+            out.push(StoredChunkMeta {
+                hash,
+                size: size.max(0) as u64,
+                created_at_unix: system_time_to_unix_nanos(created_at),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn delete_chunks(
+        &self,
+        scope: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64)> {
+        validate_identifier("scope_id", scope)?;
+        if hashes.is_empty() {
+            return Ok((0, 0));
+        }
+        let keys: Vec<&str> = hashes
+            .iter()
+            .filter(|h| !crate::pins::is_protected(scope, h, created_before_unix))
+            .map(ChunkHash::as_str)
+            .collect();
+        if keys.is_empty() {
+            return Ok((0, 0));
+        }
+        let db = self.client().await?;
+        let rows = match created_before_unix {
+            Some(cutoff) => {
+                let cutoff_time = unix_nanos_to_system_time(cutoff);
+                db.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
+                     RETURNING size",
+                    &[&scope, &keys, &cutoff_time],
+                )
+                .await?
+            }
+            None => {
+                db.query(
+                    "DELETE FROM textcas_chunks
+                     WHERE scope_id = $1 AND hash = ANY($2)
+                     RETURNING size",
+                    &[&scope, &keys],
+                )
+                .await?
+            }
+        };
+        let mut deleted_chunks = 0u64;
+        let mut deleted_bytes = 0u64;
+        for row in rows {
+            let size: i64 = row.try_get(0)?;
+            deleted_chunks += 1;
+            deleted_bytes += size.max(0) as u64;
+        }
+        Ok((deleted_chunks, deleted_bytes))
+    }
+
+    async fn delete_scope_chunks(&self, scope: &str) -> Result<(u64, u64)> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        let rows = db
+            .query(
+                "DELETE FROM textcas_chunks WHERE scope_id = $1 RETURNING size",
+                &[&scope],
+            )
+            .await?;
+        let mut deleted_chunks = 0u64;
+        let mut deleted_bytes = 0u64;
+        for row in rows {
+            let size: i64 = row.try_get(0)?;
+            deleted_chunks += 1;
+            deleted_bytes += size.max(0) as u64;
+        }
+        Ok((deleted_chunks, deleted_bytes))
     }
 }

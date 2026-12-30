@@ -50,7 +50,7 @@ pub(crate) fn decode(_hash: &ChunkHash, data: Vec<u8>) -> Result<Vec<u8>, StoreE
 }
 
 #[cfg(feature = "zstd")]
-use crate::{ChunkStore, ChunkStoreStats};
+use crate::{ChunkMaintenance, ChunkStore, ChunkStoreStats, StoredChunkMeta};
 #[cfg(feature = "zstd")]
 use textcas_core::ChunkPayload;
 
@@ -79,6 +79,12 @@ impl<C> CompressedChunkStore<C> {
 #[cfg(feature = "zstd")]
 #[async_trait::async_trait]
 impl<C: ChunkStore> ChunkStore for CompressedChunkStore<C> {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        self.inner.publication_lock_path(scope)
+    }
+    fn storage_identity(&self) -> Option<String> {
+        self.inner.storage_identity()
+    }
     fn compress_writes(&self) -> bool {
         self.enabled
     }
@@ -117,6 +123,29 @@ impl<C: ChunkStore> ChunkStore for CompressedChunkStore<C> {
     }
     async fn chunk_stats(&self, scope: &str) -> Result<ChunkStoreStats, StoreError> {
         self.inner.chunk_stats(scope).await
+    }
+}
+
+#[cfg(feature = "zstd")]
+#[async_trait::async_trait]
+impl<C: ChunkMaintenance> ChunkMaintenance for CompressedChunkStore<C> {
+    async fn list_scope_chunks(&self, scope_id: &str) -> Result<Vec<StoredChunkMeta>, StoreError> {
+        self.inner.list_scope_chunks(scope_id).await
+    }
+
+    async fn delete_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64), StoreError> {
+        self.inner
+            .delete_chunks(scope_id, hashes, created_before_unix)
+            .await
+    }
+
+    async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        self.inner.delete_scope_chunks(scope_id).await
     }
 }
 
