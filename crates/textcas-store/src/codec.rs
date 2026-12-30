@@ -79,6 +79,9 @@ impl<C> CompressedChunkStore<C> {
 #[cfg(feature = "zstd")]
 #[async_trait::async_trait]
 impl<C: ChunkStore> ChunkStore for CompressedChunkStore<C> {
+    fn storage_identity(&self) -> Option<String> {
+        self.inner.storage_identity()
+    }
     fn compress_writes(&self) -> bool {
         self.enabled
     }

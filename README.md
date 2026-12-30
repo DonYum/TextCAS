@@ -70,11 +70,13 @@ textcas get charter.md
 textcas verify
 textcas stats
 
-# 5. Lifecycle management, scope-isolated Mark-and-Sweep GC & portable NDJSON migration
-textcas prune charter.md --retain-latest 10 --dry-run
-textcas rm old-draft.md
-textcas gc --min-age 5m --dry-run
-textcas gc --min-age 5m
+# 5. Lifecycle management, scope-isolated Mark-and-Sweep GC (dry-run by default) & portable NDJSON migration
+textcas prune charter.md --retain-latest 10          # preview
+textcas prune charter.md --retain-latest 10 --execute
+textcas rm old-draft.md                              # preview
+textcas rm old-draft.md --execute
+textcas gc                                           # preview (default --min-age 5m)
+textcas gc --execute --min-age 5m
 textcas export --scope default --output backup.ndjson
 textcas --backend fs --store ./target-fs import --input backup.ndjson
 ```

@@ -208,7 +208,9 @@ the fixture's specific strategy and threshold.
 ### 9.2 Scope-Isolated Mark-and-Sweep GC
 
 - `gc(scope_id, GcOptions { dry_run, min_age })` returns `GcReport { scanned_manifests, reachable_chunks, reclaimed_chunks, reclaimed_bytes, dry_run }`.
-- Strictly scoped to `scope_id`; snapshots candidate chunks **before** scanning live manifests (including recursive `tree` entries), and enforces `min_age` inside the backend delete critical section so concurrent in-flight writes within the grace period are never reclaimed.
+- Safe-by-default options: `GcOptions::default()`, `PrunePolicy::default()`, and `DeleteOptions::default()` all default to `dry_run = true`, and `GcOptions::default().min_age` defaults to 5 minutes (`DEFAULT_GC_MIN_AGE`). CLI maintenance commands (`rm`, `prune`, `gc`) likewise default to dry-run preview unless `--execute` is explicitly passed.
+- Strictly scoped to `scope_id`; unified backends (`InMemoryStore`, `FsStore`, `SqliteStore`, `PostgresStore`) execute mark, strict canonical `tree` verification, and sweep atomically against concurrent writers in the same scope so concurrently reused orphan chunks are never reclaimed even when `min_age == 0`.
+- Fail-closed tree marking: if any referenced `ManifestEntry::Tree` node is missing or fails canonical verification, GC aborts with an error and performs zero deletions.
 - `dry_run = true` performs zero deletes.
 
 ### 9.3 Portable NDJSON Archive Format (`textcas-ndjson`, Schema 1)
