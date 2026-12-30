@@ -22,7 +22,13 @@ def cases(group):
                 for shape in ("flat", "tree"):
                     for codec in ("raw", "zstd"):
                         for edit in ("local", "edit"):
-                            if group == "focus":
+                            if group == "flat":
+                                if (kind, size, edit, shape, codec) != (
+                                        "spec", 10000000, "edit", "flat", "zstd"):
+                                    continue
+                                if db not in ("pg", "sqlite"):
+                                    continue
+                            elif group == "focus":
                                 if kind != "rust" or size != 10000000 or edit != "edit":
                                     continue
                                 if shape != "tree" or codec != "zstd":
@@ -38,11 +44,13 @@ def cases(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("group", choices=("matrix", "focus", "full", "cross"))
+    parser.add_argument("group", choices=("matrix", "focus", "flat", "full", "cross"))
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=3)
     args = parser.parse_args()
+    if args.iterations < 1 or args.rounds < 1:
+        parser.error("rounds and iterations must be positive")
     for line in (BASE / "frozen.sha256").read_text().splitlines():
         digest, name = line.split()
         if hashlib.sha256((SAMPLES / name).read_bytes()).hexdigest() != digest:
