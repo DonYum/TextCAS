@@ -127,6 +127,12 @@ pub struct ScopeStats {
 /// Every operation requires `scope_id` so no backend exposes bare-hash global lookups.
 #[async_trait]
 pub trait ChunkStore: Send + Sync {
+    /// Local sidecar used to coordinate split-store publication with GC.
+    /// Decorators around a local backend should forward this method.
+    fn publication_lock_path(&self, _scope: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Optional opaque storage identity paired with [`ManifestStore::storage_identity`] so
     /// [`crate::TextCas`] can verify both traits address the same backing store.
     fn storage_identity(&self) -> Option<String> {
@@ -212,6 +218,12 @@ pub trait AtomicWriter: Send + Sync {
 /// Storage abstraction for append-only version manifests.
 #[async_trait]
 pub trait ManifestStore: Send + Sync {
+    /// Local sidecar used to coordinate split-store publication with GC.
+    /// Decorators around a local backend should forward this method.
+    fn publication_lock_path(&self, _scope: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// Optional opaque storage identity paired with [`ChunkStore::storage_identity`].
     fn storage_identity(&self) -> Option<String> {
         None

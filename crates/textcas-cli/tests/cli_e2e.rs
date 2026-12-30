@@ -2326,7 +2326,7 @@ fn cli_cross_process_fs_gc_vs_put_reuse_and_sqlite_concurrent_import_vs_gc() {
         });
 
         // Backdate all 1,200 orphan chunks by 10 minutes so `--min-age 5m` will sweep them.
-        for prefix in std::fs::read_dir(&chunks_root).unwrap() {
+        for prefix in std::fs::read_dir(chunks_root).unwrap() {
             let prefix = prefix.unwrap();
             if !prefix.file_type().unwrap().is_dir() {
                 continue;

@@ -84,6 +84,25 @@ where
         self
     }
 
+    fn publication_paths(&self, scope: &str) -> Vec<std::path::PathBuf> {
+        [
+            self.manifests.publication_lock_path(scope),
+            self.chunks.publication_lock_path(scope),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    pub(crate) async fn guard_publication(
+        &self,
+        scope: &str,
+    ) -> Result<Vec<crate::file_lock::OsFileLock>, StoreError> {
+        crate::file_lock::publication_locks(self.publication_paths(scope), false)
+            .await?
+            .ok_or_else(|| StoreError::Internal("publication lock unavailable".into()))
+    }
+
     pub fn manifest_store(&self) -> &M {
         &self.manifests
     }
@@ -181,6 +200,7 @@ where
         // Pin all chunk/tree hashes from before writing chunks through manifest publication so
         // split-backend GC (even at `min_age == 0`) cannot reclaim newly written or reused chunks
         // while `append_manifest` is still in flight.
+        let _publication = self.guard_publication(scope_id).await?;
         let _write_pin = crate::pins::WritePinGuard::acquire(
             scope_id,
             normalized_chunks.iter().map(|c| c.hash.clone()),
@@ -482,6 +502,7 @@ where
         validate_rfc3339_timestamp(&created_at)?;
 
         let target = self.get_manifest(scope_id, doc_id, target_version).await?;
+        let _publication = self.guard_publication(scope_id).await?;
         let direct_hashes: Vec<ChunkHash> = target
             .entries
             .iter()
@@ -951,6 +972,29 @@ where
                 return atomic.atomic_gc(scope_id, opts).await;
             }
         }
+
+        // Take the publication locks before marking and keep them until
+        // delete_chunks returns. A busy scope is deferred, never waited on:
+        // a writer may itself be awaiting this GC in a callback. Opaque
+        // chunk adapters must forward publication_lock_path to participate.
+        let _publication = if opts.dry_run || self.chunks.publication_lock_path(scope_id).is_none() {
+            Vec::new()
+        } else {
+            match crate::file_lock::publication_locks(self.publication_paths(scope_id), true).await? {
+                Some(locks) => locks,
+                None => {
+                    let live = self.manifests.list_scope_manifests(scope_id).await?;
+                    let reachable = self.collect_reachable_chunks_async(scope_id, &live).await?;
+                    return Ok(GcReport {
+                        scanned_manifests: live.len() as u64,
+                        reachable_chunks: reachable.len() as u64,
+                        reclaimed_chunks: 0,
+                        reclaimed_bytes: 0,
+                        dry_run: false,
+                    });
+                }
+            }
+        };
 
         // Split-backend fallback (`M != C`):
         // 1. Snapshot candidate chunks first.

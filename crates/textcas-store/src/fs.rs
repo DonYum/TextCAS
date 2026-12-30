@@ -14,6 +14,7 @@ use textcas_core::{
 };
 
 use crate::error::StoreError;
+use crate::file_lock::OsFileLock;
 use crate::service::{SaveOptions, SaveResult};
 use crate::time::{sub_duration, system_time_to_unix_nanos, utc_now_rfc3339, utc_now_unix_nanos};
 use crate::traits::{
@@ -34,127 +35,6 @@ fn shared_root_lock(canonical_root: &Path) -> Arc<Mutex<()>> {
             .entry(canonical_root.to_path_buf())
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     )
-}
-
-struct OsFileLock {
-    file: fs::File,
-}
-
-impl OsFileLock {
-    fn lock_exclusive(path: &Path) -> Result<Self, StoreError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_EX: i32 = 2;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            let fd = file.as_raw_fd();
-            loop {
-                let rc = unsafe { flock(fd, LOCK_EX) };
-                if rc == 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.kind() != ErrorKind::Interrupted {
-                    return Err(StoreError::Io(err));
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
-            #[repr(C)]
-            struct Overlapped {
-                internal: usize,
-                internal_high: usize,
-                offset: u32,
-                offset_high: u32,
-                h_event: *mut std::ffi::c_void,
-            }
-            extern "system" {
-                fn LockFileEx(
-                    h_file: *mut std::ffi::c_void,
-                    dw_flags: u32,
-                    dw_reserved: u32,
-                    n_number_of_bytes_to_lock_low: u32,
-                    n_number_of_bytes_to_lock_high: u32,
-                    lp_overlapped: *mut Overlapped,
-                ) -> i32;
-            }
-            let mut overlapped = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: std::ptr::null_mut(),
-            };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle(),
-                    LOCKFILE_EXCLUSIVE_LOCK,
-                    0,
-                    1,
-                    0,
-                    &mut overlapped,
-                )
-            };
-            if ok == 0 {
-                return Err(StoreError::Io(std::io::Error::last_os_error()));
-            }
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for OsFileLock {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            const LOCK_UN: i32 = 8;
-            extern "C" {
-                fn flock(fd: i32, operation: i32) -> i32;
-            }
-            let _ = unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            #[repr(C)]
-            struct Overlapped {
-                internal: usize,
-                internal_high: usize,
-                offset: u32,
-                offset_high: u32,
-                h_event: *mut std::ffi::c_void,
-            }
-            extern "system" {
-                fn UnlockFileEx(
-                    h_file: *mut std::ffi::c_void,
-                    dw_reserved: u32,
-                    n_number_of_bytes_to_unlock_low: u32,
-                    n_number_of_bytes_to_unlock_high: u32,
-                    lp_overlapped: *mut Overlapped,
-                ) -> i32;
-            }
-            let mut overlapped = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: std::ptr::null_mut(),
-            };
-            let _ = unsafe { UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
-        }
-    }
 }
 
 struct FsLockGuard<'a> {
@@ -561,6 +441,11 @@ fn scan_doc_versions(doc_dir: &Path) -> Result<Vec<u64>, StoreError> {
 
 #[async_trait]
 impl ChunkStore for FsStore {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        let key = hash_str(HashAlg::Sha256, scope);
+        Some(self.root.join(format!(".publish-{key}.lock")))
+    }
+
     fn storage_identity(&self) -> Option<String> {
         Some(self.identity.clone())
     }
@@ -805,6 +690,11 @@ impl AtomicWriter for FsStore {
 
 #[async_trait]
 impl ManifestStore for FsStore {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        let key = hash_str(HashAlg::Sha256, scope);
+        Some(self.root.join(format!(".publish-{key}.lock")))
+    }
+
     fn storage_identity(&self) -> Option<String> {
         Some(self.identity.clone())
     }

@@ -42,5 +42,6 @@ pub use sqlite::SqliteStore;
 
 mod codec;
 mod pins;
+mod file_lock;
 #[cfg(feature = "zstd")]
 pub use codec::CompressedChunkStore;

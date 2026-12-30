@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS manifests (
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
     identity: String,
+    file_path: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -154,6 +155,15 @@ where
 }
 
 impl SqliteStore {
+    fn scope_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        let key = textcas_core::hash_str(HashAlg::Sha256, scope);
+        self.file_path.as_ref().map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".publish-{key}.lock"));
+            name.into()
+        })
+    }
+
     /// Open or create a SQLite TextCAS database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         if let Some(parent) = path.as_ref().parent() {
@@ -164,7 +174,7 @@ impl SqliteStore {
         let path_ref = path.as_ref();
         let conn = retry_rusqlite(|| Connection::open(path_ref))?;
         let canonical = std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf());
-        Self::init(conn, Some(format!("sqlite:{}", canonical.display())))
+        Self::init(conn, Some(canonical))
     }
 
     /// Create an in-memory SQLite database (useful for tests).
@@ -173,7 +183,7 @@ impl SqliteStore {
         Self::init(conn, None)
     }
 
-    fn init(mut conn: Connection, file_identity: Option<String>) -> Result<Self, StoreError> {
+    fn init(mut conn: Connection, file_path: Option<std::path::PathBuf>) -> Result<Self, StoreError> {
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
@@ -213,9 +223,15 @@ impl SqliteStore {
         }
 
         let conn = Arc::new(Mutex::new(conn));
-        let identity = file_identity
+        let identity = file_path
+            .as_ref()
+            .map(|path| format!("sqlite:{}", path.display()))
             .unwrap_or_else(|| format!("sqlite:mem:{:p}", Arc::as_ptr(&conn)));
-        Ok(Self { conn, identity })
+        Ok(Self {
+            conn,
+            identity,
+            file_path,
+        })
     }
 }
 
@@ -329,6 +345,10 @@ fn decode_stored_manifest(
 
 #[async_trait]
 impl ChunkStore for SqliteStore {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        self.scope_lock_path(scope)
+    }
+
     fn storage_identity(&self) -> Option<String> {
         Some(self.identity.clone())
     }
@@ -819,6 +839,10 @@ impl AtomicWriter for SqliteStore {
 
 #[async_trait]
 impl ManifestStore for SqliteStore {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        self.scope_lock_path(scope)
+    }
+
     fn storage_identity(&self) -> Option<String> {
         Some(self.identity.clone())
     }
