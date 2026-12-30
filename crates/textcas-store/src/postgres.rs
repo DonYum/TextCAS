@@ -739,18 +739,34 @@ impl AtomicWriter for PostgresStore {
         }
         let verify_keys: Vec<&str> = verify_set.into_iter().collect();
 
-        // Wave 2 (1 RTT): strict FIFO order:
-        //   1) INSERT chunks in ascending hash order (ON CONFLICT DO NOTHING)
-        //   2) SELECT chunk bodies in a fresh READ COMMITTED snapshot (sees any concurrent insert
-        //      we waited for on conflict)
-        //   3) INSERT manifest (still uncommitted; rolled back if verification below fails)
-        let (chunks_written, fetched_rows) = if !normalized.is_empty() {
-            let mut keys = Vec::with_capacity(normalized.len());
-            let mut encoded_bodies = Vec::with_capacity(normalized.len());
-            for c in &normalized {
+        // Large edits usually reuse most payloads. An extra scoped key query is
+        // cheaper than encoding and sending the full batch again. Skip this RTT
+        // for new documents and small saves. This is only an insertion filter:
+        // still read back and verify *all* keys after ON CONFLICT below.
+        let mut existing = HashSet::new();
+        if next > 1
+            && (!compress || cfg!(feature = "zstd"))
+            && normalized.iter().map(|c| c.bytes.len()).sum::<usize>() >= 256 * 1024
+        {
+            let stmt = tx
+                .prepare_cached("SELECT hash FROM textcas_chunks WHERE scope_id = $1 AND hash = ANY($2)")
+                .await?;
+            for row in tx.query(&stmt, &[&m.scope_id, &verify_keys]).await? {
+                existing.insert(row.try_get::<_, String>(0)?);
+            }
+        }
+        let mut keys = Vec::new();
+        let mut encoded_bodies = Vec::new();
+        for c in &normalized {
+            if !existing.contains(c.hash.as_str()) {
                 keys.push(c.hash.as_str());
                 encoded_bodies.push(crate::codec::encode(&c.bytes, compress)?);
             }
+        }
+
+        // FIFO order: ascending inserts, fresh snapshot after any conflicting
+        // writer, then uncommitted manifest (rolled back on verification error).
+        let (chunks_written, fetched_rows) = if !keys.is_empty() {
             let (inserted, rows, _) = OrderedPipeline3::new(
                 Box::pin(tx.execute(&st_ins_chunks, &[&m.scope_id, &keys, &encoded_bodies])),
                 Box::pin(tx.query(&st_read_chunks, &[&m.scope_id, &verify_keys])),

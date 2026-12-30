@@ -287,40 +287,50 @@ fn write_chunks_in_tx(
         .prepare_cached("UPDATE chunks SET created_at = ?3 WHERE scope_id = ?1 AND hash = ?2")
         .map_err(map_sqlite_tx_err)?;
     for chunk in payloads {
-        let stored = crate::codec::encode(&chunk.bytes, compress)?;
-        let expected_size = chunk.bytes.len() as u64;
-        let changed = insert_stmt
-            .execute(params![
-                scope,
-                chunk.hash.as_str(),
-                stored.len() as i64,
-                &stored,
-                &now,
-            ])
-            .map_err(map_sqlite_tx_err)?;
-        if changed == 0 {
-            let (stored_size, stored_data): (i64, Vec<u8>) = select_stmt
+        // BEGIN IMMEDIATE excludes concurrent writers. Look up large compressed
+        // batches before encoding so verified reuse never recompresses a body.
+        let mut lookup = || -> Result<Option<(i64, Vec<u8>)>, TxAttemptError> {
+            select_stmt
                 .query_row(params![scope, chunk.hash.as_str()], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
-                .map_err(map_sqlite_tx_err)?;
-            if stored_size < 0 || (stored_size as usize) != stored_data.len() {
-                return Err(TxAttemptError::Fatal(StoreError::from(
-                    CoreError::SizeMismatch {
-                        hash: chunk.hash.clone(),
-                        expected: stored_size.max(0) as u64,
-                        actual: stored_data.len() as u64,
-                    },
-                )));
-            }
-            let decoded = crate::codec::decode(&chunk.hash, stored_data)?;
-            let _ = verify_chunk(HashAlg::Sha256, &chunk.hash, expected_size, &decoded)?;
-            touch_stmt
-                .execute(params![scope, chunk.hash.as_str(), &now])
-                .map_err(map_sqlite_tx_err)?;
+                .optional()
+                .map_err(map_sqlite_tx_err)
+        };
+        let existing = if cfg!(feature = "zstd") && compress && payloads.len() >= 8 {
+            lookup()?
         } else {
-            inserted += changed;
+            None
+        };
+        let (stored_size, stored_data) = match existing {
+            Some(row) => row,
+            None => {
+                let stored = crate::codec::encode(&chunk.bytes, compress)?;
+                let changed = insert_stmt
+                    .execute(params![scope, chunk.hash.as_str(), stored.len() as i64, &stored, &now])
+                    .map_err(map_sqlite_tx_err)?;
+                if changed != 0 {
+                    inserted += changed;
+                    continue;
+                }
+                lookup()?.ok_or_else(|| map_sqlite_tx_err(rusqlite::Error::QueryReturnedNoRows))?
+            }
+        };
+        let expected_size = chunk.bytes.len() as u64;
+        if stored_size < 0 || (stored_size as usize) != stored_data.len() {
+            return Err(TxAttemptError::Fatal(StoreError::from(
+                CoreError::SizeMismatch {
+                    hash: chunk.hash.clone(),
+                    expected: stored_size.max(0) as u64,
+                    actual: stored_data.len() as u64,
+                },
+            )));
         }
+        let decoded = crate::codec::decode(&chunk.hash, stored_data)?;
+        let _ = verify_chunk(HashAlg::Sha256, &chunk.hash, expected_size, &decoded)?;
+        touch_stmt
+            .execute(params![scope, chunk.hash.as_str(), &now])
+            .map_err(map_sqlite_tx_err)?;
     }
     Ok(inserted)
 }
@@ -384,68 +394,7 @@ impl ChunkStore for SqliteStore {
                 let tx = guard
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(map_sqlite_tx_err)?;
-                let now = utc_now_rfc3339_nanos();
-                let mut inserted = 0usize;
-                {
-                    let mut insert_stmt = tx
-                        .prepare_cached(
-                            "INSERT OR IGNORE INTO chunks (scope_id, hash, size, data, created_at) \
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                        )
-                        .map_err(map_sqlite_tx_err)?;
-                    let mut select_stmt = tx
-                        .prepare_cached(
-                            "SELECT size, data FROM chunks WHERE scope_id = ?1 AND hash = ?2",
-                        )
-                        .map_err(map_sqlite_tx_err)?;
-                    let mut touch_stmt = tx
-                        .prepare_cached(
-                            "UPDATE chunks SET created_at = ?3 WHERE scope_id = ?1 AND hash = ?2",
-                        )
-                        .map_err(map_sqlite_tx_err)?;
-                    for chunk in &payloads {
-                        let expected_size = chunk.bytes.len() as u64;
-                        let physical = crate::codec::encode(&chunk.bytes, compress)?;
-                        let changed = insert_stmt
-                            .execute(params![
-                                &scope,
-                                chunk.hash.as_str(),
-                                physical.len() as i64,
-                                &physical,
-                                &now,
-                            ])
-                            .map_err(map_sqlite_tx_err)?;
-                        if changed == 0 {
-                            // Existing chunk (or concurrent insert): verify stored payload before reuse.
-                            let (stored_size, stored_data): (i64, Vec<u8>) = select_stmt
-                                .query_row(params![&scope, chunk.hash.as_str()], |row| {
-                                    Ok((row.get(0)?, row.get(1)?))
-                                })
-                                .map_err(map_sqlite_tx_err)?;
-                            if stored_size < 0 || stored_size as usize != stored_data.len() {
-                                return Err(TxAttemptError::Fatal(StoreError::from(
-                                    CoreError::SizeMismatch {
-                                        hash: chunk.hash.clone(),
-                                        expected: stored_data.len() as u64,
-                                        actual: stored_size.max(0) as u64,
-                                    },
-                                )));
-                            }
-                            let _ = verify_chunk(
-                                HashAlg::Sha256,
-                                &chunk.hash,
-                                expected_size,
-                                &crate::codec::decode(&chunk.hash, stored_data)?,
-                            )?;
-                            // Refresh timestamp on verified reuse so concurrent GC respects min_age.
-                            touch_stmt
-                                .execute(params![&scope, chunk.hash.as_str(), &now])
-                                .map_err(map_sqlite_tx_err)?;
-                        } else {
-                            inserted += changed;
-                        }
-                    }
-                }
+                let inserted = write_chunks_in_tx(&tx, &scope, &payloads, compress)?;
                 tx.commit().map_err(map_sqlite_tx_err)?;
                 Ok(inserted)
             })
