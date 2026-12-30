@@ -115,49 +115,59 @@
 
 ## 4. 技术栈选择
 
-### 4.1 核心语言对比
+### 4.1 核心语言对比与拍板结论
+
+结合 TextCAS 的核心定位——**独立通用内核、面向多端与多语言复用（CLI + 独立服务 + 未来浏览器 WASM / Python Agent / Node.js 绑定）**——各候选语言对比如下：
 
 | 语言 | 优势 | 短板 | 适用定位 |
 | --- | --- | --- | --- |
-| **Go（推荐首选）** | 并发模型（goroutine）天然适合批量拉块与并发段落 Diff；标准库自带 `crypto/sha256`、`encoding/json`、`database/sql`，核心零重依赖；可一套代码同时产出 **Go 内嵌库 + 独立 HTTP/gRPC 服务 + 单二进制 CLI**；极易直接内嵌进主流 Go 后端零网络开销复用 | 无法直接在浏览器端原生运行（前端展示依赖服务端下发 Diff 结果，或单独轻渲染） | **服务端内嵌基础库 + 独立轻量服务/CLI** |
-| **Rust（次选）** | 极致性能与低内存占用；适合超大规模大文本与高速内容分块（FastCDC）；可通过 WASM/FFI 覆盖浏览器与多语言绑定 | 研发与维护门槛高；Go/Python 后端接入需走 CGO/FFI 或跨进程边界，抵消直接内嵌的简洁性；文本版本管理瓶颈多在 I/O 与业务模型而非极限 CPU | **跨语言高性能存储内核 / 浏览器本地 WASM 引擎** |
-| **TypeScript / Node.js** | 前端、Electron 桌面端与 Node 全栈直接共享类型和逻辑，原型最快 | 大文本并发 Diff、压缩与长驻服务端内存表现不如 Go/Rust；非 Node 后端难以直接内嵌 | **纯前端 / 桌面端本地版控或全 TS 栈** |
+| **Rust（推荐首选，主内核）** | UTF-8 零拷贝切片（`&str`）与强类型 `enum` 天然契合 Manifest / Diff AST 建模；无 GC 抖动，适合 MB 级大文本与高频快照的并发分块/Diff；文本/存储生态极度契合（`pulldown-cmark`、`similar`/`imara-diff`、`blake3`、`fastcdc`、`zstd`）；**采用 Sans-I/O 纯核心后，可一套代码覆盖 CLI、独立服务、小体积 WASM（无 GC 运行时）、Python（PyO3）与 Node（napi-rs）绑定** | 异步存储层与生命周期上手门槛高于 Go；若 Go 后端需要同进程与业务表共享数据库事务（如 `*pgx.Tx`），Rust 无法直接零成本内嵌，需通过独立服务或遵循同规范的轻量适配层衔接 | **独立通用核心引擎（CLI / 独立服务 / WASM / 多语言绑定）** |
+| **Go（按需轻量适配）** | 并发与数据库/网络 I/O 编写平直、研发门槛低；在 Go 业务后端中可原生 `import` 零 FFI 开销，直接复用 `*pgx.Tx` 与业务表同事务写入 | WASM 产物体积大且携带完整 GC 运行时；通过 CGO 暴露给 Python/Node/C 需嵌整套 Go Runtime，跨语言嵌入受限；高级 Diff / FastCDC 生态弱于 Rust | **Go 业务侧按需补充的轻量同事务读写适配层** |
+| **TypeScript / Node.js** | 前端、Electron 桌面端与 Node 全栈直接共享类型，原型最快 | 大文本并发 Diff、压缩与长驻服务端内存表现不如 Rust/Go；非 JS 后端难以复用 | **优先消费 Rust 编译的 WASM / `napi-rs` 产物；纯 TS 仅作极轻场景备选** |
 
-> **推荐结论**：优先选用 **Go** 实现核心库与可插拔存储接口，并将 **Manifest 格式定义成语言无关的 JSON Schema 规范**。这样既能最快落地、零开销内嵌进 Go 服务端或打包成独立 CLI/HTTP 服务，又保留了未来按同一份规范补充轻量化 TypeScript / Rust 实现的灵活性。
+> **已拍板路线（BEIY-132）**：**先定语言无关的 `spec/` 规范，主内核采用 Rust（Sans-I/O 纯核心 + 独立异步存储/服务层），必要时按同一套规范补轻量 Go 读写适配**。
+> - **`spec/` 先行**：把 Manifest/Chunk 的 JSON Schema、规范化哈希计算规则与跨语言黄金测试向量（golden test vectors）固化在 `spec/` 中，作为唯一格式事实来源；
+> - **Rust 主内核（Sans-I/O 分层）**：核心 crate `textcas-core` 保持纯同步、零 I/O、零 `tokio`，既把 Rust 在异步生命周期上的工程复杂度隔绝在存储层之外，又让同一份核心代码可直接编译为 CLI、独立服务、WASM 与 Python/Node 绑定；
+> - **按需补轻量 Go 适配**：当且仅当上游 Go 后端存在“与业务表同进程共享 PostgreSQL 事务”的硬需求时，在 `adapters/go/` 基于同一套 `spec/` 补齐最小读写适配并跑通同一份黄金测试向量，保证跨语言 100% 互通。
 
 ### 4.2 存储引擎选型（通过 `Store` 接口解耦）
 
-建议核心层仅依赖两个极简抽象接口：`ManifestStore`（版本元数据与清单）与 `ChunkStore`（不可变内容块）：
+建议核心层仅依赖两个极简抽象接口：`ManifestStore`（版本元数据与清单）与 `ChunkStore`（不可变内容块），在 Rust 存储层通过 Cargo feature flag 按需启用具体后端：
 
 | 存储后端 | 定位 | 特点 |
 | --- | --- | --- |
-| **PostgreSQL**（生产首选） | 服务端多租户生产环境 | 事务强一致、`JSONB` 存 Manifest、支持按 `scope_id` 天然隔离、自带 TOAST/LZ4 压缩、可与业务表同事务写入与备份 |
-| **SQLite**（单机/嵌入式首选） | 本地 CLI、桌面端、单测与轻量部署 | 单文件零外部依赖，开箱即用 |
+| **PostgreSQL**（生产首选） | 服务端多租户生产环境 | 事务强一致、`JSONB` 存 Manifest、支持按 `scope_id` 天然隔离、自带 TOAST/LZ4 压缩、可与业务表同库备份（Rust 侧可用 `sqlx`；Go 业务若需同事务写入可配合轻量 Go 适配） |
+| **SQLite**（单机/嵌入式首选） | 本地 CLI、桌面端、单测与轻量部署 | 单文件零外部依赖，开箱即用（`rusqlite` / `sqlx`） |
 | **本地文件系统（FS）** | 纯文本/文件存储诉求 | 类似 Git `.objects/ab/cdef...` 分级目录存不可变块，易于离线检查与迁移 |
-| **S3 兼容对象存储（二阶段可选）** | 海量历史与大块归档 | 元数据与 Manifest 留 DB，大块（zstd 压缩）沉到 S3/MinIO/OSS，减轻数据库体积与备份压力 |
+| **S3 兼容对象存储（二阶段可选）** | 海量历史与大块归档 | 元数据与 Manifest 留 DB，大块（zstd 压缩）沉到 S3/MinIO/OSS，减轻数据库体积与备份压力（可借助 `object_store` 统一抽象） |
 
 ### 4.3 关键算法与基础件选型
 
-- **内容哈希**：默认 **`SHA-256`**（标准库内置、抗碰撞安全、生态通用）；Manifest 中显式记录 `hash_alg` 字段，后续可平滑扩展 `BLAKE3`。
+- **内容哈希**：默认 **`SHA-256`**（`sha2`，抗碰撞安全、跨语言生态通用）；Manifest 中显式记录 `hash_alg` 字段，后续可平滑扩展 **`BLAKE3`**（`blake3`，SIMD 加速）。
 - **切块策略（Chunking）**：
-  - 默认采用 **语义/段落切分**（按 Markdown 块边界：标题、围栏代码块、列表块、空行分段），保证改动尽量局部化、Diff 结果最贴合人类阅读直觉；
+  - 默认采用 **语义/段落切分**（基于 `pulldown-cmark` / `comrak` 的精确字节偏移零拷贝切片，按 Markdown 块边界：标题、围栏代码块、列表块、空行分段），保证改动尽量局部化、Diff 结果贴合人类阅读直觉；
   - **短段内联阈值**：如 `< 256 bytes`（可配置）直接 `inline` 写进 Manifest，不单独建块；
-  - **递归大块切分**：单段超过阈值（如 `> 16 KB` 或 `> 32 KB`）时，再按行或内容定义分块（FastCDC）拆成子 Manifest（`type: "tree"`）。
-- **压缩**：ChunkStore 层可选透明 **`zstd`** 压缩（对 Markdown/JSON 文本压缩率高、解压极快），对上层完全无感。
-- **两阶段 Diff**：
-  1. Manifest 层：基于内容签名（inline 文本哈希或 chunk hash）做序列对齐（Myers / patience diff），同签名直接跳过；
-  2. 变动段层：仅对变更区间内需要展示细节的配对块并发拉取原文，计算行级/词级 Diff（输出结构化 Hunk，方便 CLI 终端着色或 Web 前端渲染红绿 Diff）。
+  - **递归大块切分**：单段超过阈值（如 `> 16 KB` 或 `> 32 KB`）时，再按行或内容定义分块（`fastcdc`）拆成子 Manifest（`type: "tree"`）。
+- **压缩**：`ChunkStore` 层可选透明 **`zstd`** 压缩（对 Markdown/JSON 文本压缩率高、解压极快），对上层完全无感。
+- **两阶段 Diff（Sans-I/O 解耦）**：
+  1. **Manifest 层（纯计算）**：`textcas-core` 基于内容签名（inline 文本哈希或 chunk hash）做序列对齐（Myers / Patience / Histogram，参考 `similar` / `imara-diff`），同签名直接跳过，并产出待拉取的变动块哈希集合；
+  2. **变动段层（并发拉块 + 并行细粒度 Diff）**：上层存储并发批量拉取变更区间内配对块的原文，再交回 `textcas-core`（可借助 `rayon` 并行）计算行级/词级 Diff，输出结构化 Hunk 供 CLI 终端着色或 Web/WASM 前端渲染。
 
-### 4.4 建议的最小模块划分
+### 4.4 建议的最小模块划分（Cargo Workspace + Sans-I/O）
 
 ```text
-textcas/
-├── spec/           # Manifest & Chunk JSON 格式规范（语言无关）
-├── chunker/        # 段落切分、短段内联判定、大块递归切分
-├── cas/            # 核心引擎：SaveVersion / GetVersion / Restore / Verify
-├── diff/           # 两阶段并发 Diff（Manifest 对齐 + 变动块细粒度 Diff）
-├── store/          # 可插拔存储接口及实现（memory / sqlite / postgres / fs）
-└── cmd/textcas/    # 轻量 CLI（写入、读取、对比、校验、基准测试）
+textcas/                              # Cargo Workspace
+├── spec/                             # 语言无关规范：Manifest & Chunk JSON Schema + 跨语言黄金测试向量
+├── crates/
+│   ├── textcas-core/                 # 纯同步、零 I/O 核心（chunker / manifest / diff / verify），直出 WASM/FFI
+│   ├── textcas-store/                # 异步存储抽象（ManifestStore / ChunkStore）与可插拔后端（memory / sqlite / postgres / fs / s3）
+│   ├── textcas-cli/                  # 单二进制 CLI（save / get / diff / restore / verify / bench）
+│   ├── textcas-server/               # 可选轻量独立 HTTP/gRPC 服务（axum / tonic）
+│   └── textcas-bindings/             # 二阶段按需扩展：wasm / python (PyO3) / node (napi-rs)
+├── adapters/
+│   └── go/                           # 按需扩展：遵循 spec/ 的轻量 Go 读写适配（用于 Go 后端同事务集成）
+└── docs/
+    └── design-discussion.md
 ```
 
 ---
