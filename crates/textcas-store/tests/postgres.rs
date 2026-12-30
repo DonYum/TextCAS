@@ -615,3 +615,95 @@ async fn postgres_lifecycle_gc_and_cross_backend_export_import() {
     let verified = cas_pg.verify_scope(import_dst).await.unwrap();
     assert_eq!(verified.len(), 40);
 }
+
+#[tokio::test]
+#[ignore = "run scripts/test-postgres.sh with an isolated PG17 database"]
+async fn postgres_pipelined_visibility_skip_unchanged_and_inline_paths() {
+    let url = std::env::var("TEXTCAS_TEST_PG").unwrap();
+    let store = PostgresStore::connect(&url).await.unwrap();
+    let cas = TextCas::new(store.clone(), store.clone());
+
+    let scope = "pg-pipeline-reg";
+    let doc = "doc-inline";
+
+    // Inline-only document path (empty chunks slice) + skip_if_unchanged under pipelined Wave 1.
+    let v1 = cas
+        .save_version(scope, doc, "short inline body\n", expect(0))
+        .await
+        .unwrap();
+    assert_eq!(v1.manifest.version, 1);
+    assert_eq!(v1.chunks_written, 0);
+    assert!(!v1.unchanged);
+
+    let skipped = cas
+        .save_version(
+            scope,
+            doc,
+            "short inline body\n",
+            SaveOptions {
+                expected_version: Some(1),
+                skip_if_unchanged: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(skipped.unchanged);
+    assert_eq!(skipped.manifest.version, 1);
+
+    // Conflict with skip_if_unchanged=true must still return VersionConflict.
+    let err = cas
+        .save_version(
+            scope,
+            doc,
+            "short inline body\n",
+            SaveOptions {
+                expected_version: Some(0),
+                skip_if_unchanged: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 0,
+            actual: 1,
+            ..
+        }
+    ));
+
+    // Concurrent serialized writers on same doc: every loser must observe the winner's new
+    // version via fresh READ COMMITTED snapshot after advisory lock acquisition.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(12));
+    let mut handles = Vec::new();
+    for i in 0..12usize {
+        let c = cas.clone();
+        let b = barrier.clone();
+        handles.push(tokio::spawn(async move {
+            let body = format!("body-{i}-{}", "x".repeat(300));
+            b.wait().await;
+            c.save_version(scope, doc, &body, expect(1)).await
+        }));
+    }
+    let mut wins = 0;
+    let mut conflicts = 0;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(r) => {
+                assert_eq!(r.manifest.version, 2);
+                wins += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 1,
+                actual: 2,
+                ..
+            }) => conflicts += 1,
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+    assert_eq!(wins, 1);
+    assert_eq!(conflicts, 11);
+    cas.verify_scope(scope).await.unwrap();
+}

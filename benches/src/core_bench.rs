@@ -70,10 +70,17 @@ fn cpu_ns<T>(mut f: impl FnMut() -> T) -> u64 {
 pub fn run(mode: &str, path: &str, shape: &str) {
     let a = fs::read_to_string(path).unwrap();
     let b = fs::read_to_string(format!("{path}.edit")).unwrap();
+    let max_chunk_bytes = match shape {
+        "flat" => None,
+        "tree" => Some(2048),
+        "tree8k" => Some(8192),
+        "tree16k" => Some(16384),
+        other => panic!("unknown shape: {other}"),
+    };
     let cfg = ChunkConfig {
         inline_threshold: 0,
         strategy: ChunkStrategy::BlankLineParagraph,
-        max_chunk_bytes: (shape == "tree").then_some(2048),
+        max_chunk_bytes,
         ..Default::default()
     };
     let first = chunk_text(&a, &cfg);
@@ -122,7 +129,11 @@ pub fn run(mode: &str, path: &str, shape: &str) {
         .iter()
         .filter(|e| matches!(e, ManifestEntry::Tree { .. }))
         .count();
-    assert_eq!(trees > 0, shape == "tree");
+    if shape == "flat" {
+        assert_eq!(trees, 0);
+    } else if shape == "tree" {
+        assert!(trees > 0);
+    }
     let bytes = |d: &ChunkedDocument| d.chunks.iter().map(|c| c.bytes.len()).sum::<usize>();
     let fresh = all.values().map(Vec::len).sum::<usize>() - bytes(&first);
     let rt = tokio::runtime::Builder::new_current_thread()

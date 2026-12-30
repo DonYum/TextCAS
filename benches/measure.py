@@ -1,6 +1,7 @@
 """Run each case in a fresh process. Save raw samples and summary rows."""
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from samples import ROOT, SIZES, SOURCES, sample
 BASE = ROOT / "benches"
 OUT = BASE / "target" / "results"
 BIN = BASE / "target" / "release" / "textcas-bench"
+FROZEN_DIR = Path(os.environ["BENCH_SAMPLES_DIR"]) if os.environ.get("BENCH_SAMPLES_DIR") else None
 
 
 def measure(*args):
@@ -31,7 +33,11 @@ def core():
     for kind in SOURCES:
         for size in SIZES:
             path = OUT / f"{kind}-{size}"
-            a, b = sample(kind, size)
+            if FROZEN_DIR is not None:
+                a = (FROZEN_DIR / f"{kind}-{size}").read_bytes()
+                b = (FROZEN_DIR / f"{kind}-{size}.edit").read_bytes()
+            else:
+                a, b = sample(kind, size)
             path.write_bytes(a)
             Path(f"{path}.edit").write_bytes(b)
             for shape in ("flat", "tree"):

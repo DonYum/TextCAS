@@ -1,8 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use pulldown_cmark::{Event, Options, Parser};
 
-use crate::hash::{hash_bytes, ChunkHash, HashAlg};
+use crate::hash::{
+    digest_to_chunk_hash, hash_bytes, hash_bytes_raw, ChunkHash, HashAlg, StreamHasher,
+};
 use crate::manifest::ManifestEntry;
 
 /// Default short-segment inline threshold in UTF-8 bytes (256 bytes).
@@ -63,7 +65,6 @@ pub struct ChunkedDocument {
 /// Concatenating the text of every entry in `ChunkedDocument::entries` is guaranteed
 /// to reproduce `text` byte-for-byte.
 pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
-    let content_hash = hash_bytes(config.hash_alg, text.as_bytes());
     let total_bytes = text.len() as u64;
 
     if text.is_empty() {
@@ -71,29 +72,20 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
             entries: Vec::new(),
             chunks: Vec::new(),
             total_bytes: 0,
-            content_hash,
+            content_hash: hash_bytes(config.hash_alg, b""),
         };
     }
 
-    let cuts = match config.strategy {
-        ChunkStrategy::MarkdownSemantic => markdown_block_boundaries(text),
-        ChunkStrategy::BlankLineParagraph => blank_line_boundaries(text),
-    };
+    let max_chunk_limit = config.max_chunk_bytes.map(|n| n.max(4));
+    let mut unique_chunks: HashMap<[u8; 32], (ChunkHash, Vec<u8>)> = HashMap::new();
+    let mut doc_hasher = StreamHasher::new(config.hash_alg);
+    let mut entries = Vec::new();
+    let mut single_chunk_digest: Option<[u8; 32]> = None;
 
-    let mut entries = Vec::with_capacity(cuts.len() + 1);
-    let mut unique_chunks: BTreeMap<ChunkHash, Vec<u8>> = BTreeMap::new();
-
-    let mut start = 0usize;
-    for end in cuts.into_iter().chain(std::iter::once(text.len())) {
-        if end <= start || end > text.len() || !text.is_char_boundary(end) {
-            continue;
-        }
-        let segment = &text[start..end];
-        if let Some(limit) = config
-            .max_chunk_bytes
-            .map(|n| n.max(4))
-            .filter(|&n| segment.len() > n)
-        {
+    let mut emit_segment = |entries: &mut Vec<ManifestEntry>, segment: &str, is_whole_doc: bool| {
+        let bytes = segment.as_bytes();
+        if let Some(limit) = max_chunk_limit.filter(|&n| segment.len() > n) {
+            doc_hasher.update(bytes);
             entries.push(crate::tree::build(
                 segment,
                 limit,
@@ -101,25 +93,67 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
                 &mut unique_chunks,
             ));
         } else if segment.len() < config.inline_threshold {
+            doc_hasher.update(bytes);
             entries.push(ManifestEntry::Inline {
                 text: segment.to_string(),
             });
         } else {
-            let bytes = segment.as_bytes();
-            let hash = hash_bytes(config.hash_alg, bytes);
+            let digest = hash_bytes_raw(config.hash_alg, bytes);
+            if is_whole_doc {
+                single_chunk_digest = Some(digest);
+            } else {
+                doc_hasher.update(bytes);
+            }
             let size = bytes.len() as u64;
-            unique_chunks
-                .entry(hash.clone())
-                .or_insert_with(|| bytes.to_vec());
+            let hash = if let Some((existing_hash, _)) = unique_chunks.get(&digest) {
+                existing_hash.clone()
+            } else {
+                let hash = digest_to_chunk_hash(&digest);
+                unique_chunks.insert(digest, (hash.clone(), bytes.to_vec()));
+                hash
+            };
             entries.push(ManifestEntry::Chunk { hash, size });
         }
-        start = end;
+    };
+
+    match config.strategy {
+        ChunkStrategy::BlankLineParagraph => {
+            let bytes = text.as_bytes();
+            let mut start = 0usize;
+            while start < bytes.len() {
+                let end = next_blank_line_cut(bytes, start);
+                let is_whole = start == 0 && end == bytes.len();
+                emit_segment(&mut entries, &text[start..end], is_whole);
+                start = end;
+            }
+        }
+        ChunkStrategy::MarkdownSemantic => {
+            let cuts = markdown_block_boundaries(text);
+            entries.reserve(cuts.len() + 1);
+            let mut start = 0usize;
+            for end in cuts.into_iter().chain(std::iter::once(text.len())) {
+                if end <= start || end > text.len() || !text.is_char_boundary(end) {
+                    continue;
+                }
+                let is_whole = start == 0 && end == text.len();
+                emit_segment(&mut entries, &text[start..end], is_whole);
+                start = end;
+            }
+        }
     }
 
-    let chunks = unique_chunks
+    let content_hash = match single_chunk_digest {
+        Some(digest) => digest_to_chunk_hash(&digest),
+        None => doc_hasher.finalize(),
+    };
+
+    // Raw SHA-256 byte ordering is strictly identical to lowercase hex string ordering.
+    let mut sorted_chunks: Vec<([u8; 32], ChunkPayload)> = unique_chunks
         .into_iter()
-        .map(|(hash, bytes)| ChunkPayload { hash, bytes })
+        .map(|(digest, (hash, bytes))| (digest, ChunkPayload { hash, bytes }))
         .collect();
+    sorted_chunks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let chunks = sorted_chunks.into_iter().map(|(_, p)| p).collect();
 
     ChunkedDocument {
         entries,
@@ -165,42 +199,32 @@ fn markdown_block_boundaries(text: &str) -> Vec<usize> {
     boundaries
 }
 
-fn blank_line_boundaries(text: &str) -> Vec<usize> {
-    let bytes = text.as_bytes();
-    let mut boundaries = Vec::new();
-    let mut i = 0usize;
-    let mut last_cut = 0usize;
-
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            // Check for LF-LF or LF-CRLF
-            let next = i + 1;
-            if next < bytes.len() && bytes[next] == b'\n' {
-                let mut end = next + 1;
-                while end < bytes.len() && bytes[end] == b'\n' {
-                    end += 1;
-                }
-                if end < bytes.len() && end > last_cut && text.is_char_boundary(end) {
-                    boundaries.push(end);
-                    last_cut = end;
-                }
-                i = end;
-                continue;
-            } else if next + 1 < bytes.len() && bytes[next] == b'\r' && bytes[next + 1] == b'\n' {
-                let mut end = next + 2;
-                while end + 1 < bytes.len() && bytes[end] == b'\r' && bytes[end + 1] == b'\n' {
-                    end += 2;
-                }
-                if end < bytes.len() && end > last_cut && text.is_char_boundary(end) {
-                    boundaries.push(end);
-                    last_cut = end;
-                }
-                i = end;
-                continue;
+/// Find the end offset of the next blank-line-delimited segment starting at `start`.
+/// Matches `\n\n+` and `\n(\r\n)+`, returning `bytes.len()` for the final segment.
+#[inline]
+fn next_blank_line_cut(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    while i < len {
+        let Some(rel) = memchr::memchr(b'\n', &bytes[i..]) else {
+            return len;
+        };
+        let next = i + rel + 1;
+        if next < len && bytes[next] == b'\n' {
+            let mut end = next + 1;
+            while end < len && bytes[end] == b'\n' {
+                end += 1;
             }
+            return end;
         }
-        i += 1;
+        if next + 1 < len && bytes[next] == b'\r' && bytes[next + 1] == b'\n' {
+            let mut end = next + 2;
+            while end + 1 < len && bytes[end] == b'\r' && bytes[end + 1] == b'\n' {
+                end += 2;
+            }
+            return end;
+        }
+        i = next;
     }
-
-    boundaries
+    len
 }
