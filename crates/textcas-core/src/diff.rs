@@ -2232,7 +2232,7 @@ fn first_line_len(text: &str) -> (usize, bool) {
 
 /// Return the trailing slice after the last `\n` or `\r` in `text`.
 fn trailing_after_last_line_break(text: &str) -> &str {
-    match text.rfind(|c| c == '\n' || c == '\r') {
+    match text.rfind(['\n', '\r']) {
         Some(idx) => &text[idx + 1..],
         None => text,
     }
@@ -2451,7 +2451,7 @@ fn read_manifests_trailing_partial(
                 return Ok(TrailingPartialRead::AtLineBreak);
             }
             start_offset = idx;
-            if let Some(pos) = slice.rfind(|c| c == '\n' || c == '\r') {
+            if let Some(pos) = slice.rfind(['\n', '\r']) {
                 parts.push(&slice[pos + 1..]);
                 break;
             }
