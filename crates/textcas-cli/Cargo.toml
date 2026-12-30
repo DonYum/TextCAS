@@ -15,6 +15,7 @@ postgres = ["textcas-store/postgres"]
 
 [dependencies]
 clap.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 textcas-core = { path = "../textcas-core" }
 textcas-store = { path = "../textcas-store" }

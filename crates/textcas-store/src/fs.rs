@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use textcas_core::{
-    hash_str, validate_identifier, verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest,
-    VersionSummary, SCHEMA_VERSION,
+    hash_str, validate_identifier, verify_chunk, ChunkHash, ChunkPayload, CoreError, HashAlg,
+    Manifest, VersionSummary, SCHEMA_VERSION,
 };
 
 use crate::error::StoreError;
 use crate::traits::{
-    normalize_chunks_for_write, AppendResult, ChunkStore, ManifestDraft, ManifestStore,
+    normalize_chunks_for_write, AppendResult, ChunkStore, ChunkStoreStats, DocumentSummary,
+    ManifestDraft, ManifestStore,
 };
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -219,6 +220,43 @@ impl ChunkStore for FsStore {
         tokio::task::spawn_blocking(move || Ok(path.exists()))
             .await
             .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let chunks_dir = self.scope_dir(scope_id).join("chunks");
+        tokio::task::spawn_blocking(move || {
+            if !chunks_dir.exists() {
+                return Ok(ChunkStoreStats::default());
+            }
+            let mut unique_chunks = 0u64;
+            let mut stored_bytes = 0u64;
+            for prefix_entry in fs::read_dir(&chunks_dir)? {
+                let prefix_entry = prefix_entry?;
+                if !prefix_entry.file_type()?.is_dir() {
+                    continue;
+                }
+                for chunk_entry in fs::read_dir(prefix_entry.path())? {
+                    let chunk_entry = chunk_entry?;
+                    if !chunk_entry.file_type()?.is_file() {
+                        continue;
+                    }
+                    if let Some(name) = chunk_entry.file_name().to_str() {
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                    }
+                    unique_chunks += 1;
+                    stored_bytes += chunk_entry.metadata()?.len();
+                }
+            }
+            Ok(ChunkStoreStats {
+                unique_chunks,
+                stored_bytes,
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
     }
 }
 
@@ -445,6 +483,72 @@ impl ManifestStore for FsStore {
                 summaries.push(manifest.summary());
             }
             Ok(summaries)
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let this = self.clone();
+        let scope = scope_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let docs_dir = this.scope_dir(&scope).join("docs");
+            if !docs_dir.exists() {
+                return Ok(Vec::new());
+            }
+            let mut docs = Vec::new();
+            for entry in fs::read_dir(&docs_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let dir_name = entry.file_name().to_string_lossy().into_owned();
+                let doc_path = entry.path();
+                let versions = scan_doc_versions(&doc_path)?;
+                let Some(&latest) = versions.last() else {
+                    continue;
+                };
+                let manifest_file = doc_path.join(format!("v{:010}.json", latest));
+                let bytes = fs::read(&manifest_file)?;
+                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                manifest.validate_structure()?;
+                if manifest.scope_id != scope {
+                    return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                        field: "scope_id",
+                        expected: scope.clone(),
+                        actual: manifest.scope_id,
+                    }));
+                }
+                if manifest.version != latest {
+                    return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                        field: "version",
+                        expected: latest.to_string(),
+                        actual: manifest.version.to_string(),
+                    }));
+                }
+                let expected_dir = hash_str(HashAlg::Sha256, &manifest.doc_id);
+                if expected_dir.as_str() != dir_name {
+                    return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                        field: "doc_id",
+                        expected: dir_name,
+                        actual: expected_dir.as_str().to_string(),
+                    }));
+                }
+                docs.push(DocumentSummary {
+                    scope_id: manifest.scope_id,
+                    doc_id: manifest.doc_id,
+                    latest_version: manifest.version,
+                    version_count: versions.len() as u64,
+                    total_bytes: manifest.total_bytes,
+                    content_hash: manifest.content_hash,
+                    updated_at: manifest.created_at,
+                    author: manifest.author,
+                    message: manifest.message,
+                });
+            }
+            docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+            Ok(docs)
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?

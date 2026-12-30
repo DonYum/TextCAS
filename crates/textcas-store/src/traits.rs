@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use textcas_core::{
     verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest, ManifestEntry, VersionSummary,
 };
@@ -80,6 +81,43 @@ pub struct AppendResult {
     pub unchanged: bool,
 }
 
+/// Summary of a document within a scope (latest version metadata + total version count).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSummary {
+    pub scope_id: String,
+    pub doc_id: String,
+    pub latest_version: u64,
+    pub version_count: u64,
+    pub total_bytes: u64,
+    pub content_hash: ChunkHash,
+    pub updated_at: String,
+    pub author: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Aggregated physical chunk storage metrics within a single scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkStoreStats {
+    pub unique_chunks: u64,
+    pub stored_bytes: u64,
+}
+
+/// Storage and deduplication statistics for a single scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeStats {
+    pub scope_id: String,
+    pub document_count: u64,
+    pub version_count: u64,
+    pub logical_bytes: u64,
+    pub inline_entries: u64,
+    pub inline_bytes: u64,
+    pub chunk_refs: u64,
+    pub chunk_ref_bytes: u64,
+    pub unique_chunks: u64,
+    pub stored_chunk_bytes: u64,
+    pub dedup_saved_bytes: u64,
+}
+
 /// Storage abstraction for immutable, tenant-scoped content-addressed chunks.
 ///
 /// Every operation requires `scope_id` so no backend exposes bare-hash global lookups.
@@ -103,6 +141,9 @@ pub trait ChunkStore: Send + Sync {
 
     /// Check whether `(scope_id, hash)` exists in this chunk store.
     async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError>;
+
+    /// Return physical chunk count and stored bytes strictly within `scope_id`.
+    async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError>;
 }
 
 /// Backends that own both tables can commit a whole operation on one connection.
@@ -159,4 +200,7 @@ pub trait ManifestStore: Send + Sync {
         scope_id: &str,
         doc_id: &str,
     ) -> Result<Vec<VersionSummary>, StoreError>;
+
+    /// List summaries for all documents stored under `scope_id`, ordered by `doc_id` ascending.
+    async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError>;
 }

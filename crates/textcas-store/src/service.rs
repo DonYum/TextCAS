@@ -5,12 +5,15 @@ use textcas_core::{
     chunk_text, execute_diff_against_text, execute_diff_with_options, plan_diff,
     plan_diff_against_text, reconstruct_text, required_chunk_hashes, validate_identifier,
     validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig, CoreError, DiffOptions,
-    DiffResult, Manifest, VerifyReport, VersionSummary,
+    DiffResult, Manifest, ManifestEntry, VerifyReport, VersionSummary,
 };
 
 use crate::error::StoreError;
 use crate::time::utc_now_rfc3339;
-use crate::traits::{normalize_chunks_for_write, ChunkStore, ManifestDraft, ManifestStore};
+use crate::traits::{
+    normalize_chunks_for_write, ChunkStore, DocumentSummary, ManifestDraft, ManifestStore,
+    ScopeStats,
+};
 
 /// Optional audit metadata and concurrency controls supplied when saving or restoring a version.
 #[derive(Debug, Clone, Default)]
@@ -270,6 +273,74 @@ where
             }
         }
         Ok(summaries)
+    }
+
+    /// List all documents within `scope_id`, ordered by `doc_id` ascending.
+    pub async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let docs = self.manifests.list_documents(scope_id).await?;
+        for doc in &docs {
+            if doc.scope_id != scope_id {
+                return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                    field: "scope_id",
+                    expected: scope_id.to_string(),
+                    actual: doc.scope_id.clone(),
+                }));
+            }
+        }
+        Ok(docs)
+    }
+
+    /// Compute storage and deduplication statistics for `scope_id`.
+    pub async fn stats(&self, scope_id: &str) -> Result<ScopeStats, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let docs = self.list_documents(scope_id).await?;
+        let chunk_stats = self.chunks.chunk_stats(scope_id).await?;
+
+        let mut version_count = 0u64;
+        let mut logical_bytes = 0u64;
+        let mut inline_entries = 0u64;
+        let mut inline_bytes = 0u64;
+        let mut chunk_refs = 0u64;
+        let mut chunk_ref_bytes = 0u64;
+
+        for doc in &docs {
+            let versions = self.list_versions(scope_id, &doc.doc_id).await?;
+            for summary in versions {
+                let manifest = self
+                    .get_manifest(scope_id, &doc.doc_id, summary.version)
+                    .await?;
+                version_count += 1;
+                logical_bytes += manifest.total_bytes;
+                for entry in &manifest.entries {
+                    match entry {
+                        ManifestEntry::Inline { text } => {
+                            inline_entries += 1;
+                            inline_bytes += text.len() as u64;
+                        }
+                        ManifestEntry::Chunk { size, .. } | ManifestEntry::Tree { size, .. } => {
+                            chunk_refs += 1;
+                            chunk_ref_bytes += *size;
+                        }
+                    }
+                }
+            }
+        }
+
+        let dedup_saved_bytes = chunk_ref_bytes.saturating_sub(chunk_stats.stored_bytes);
+        Ok(ScopeStats {
+            scope_id: scope_id.to_string(),
+            document_count: docs.len() as u64,
+            version_count,
+            logical_bytes,
+            inline_entries,
+            inline_bytes,
+            chunk_refs,
+            chunk_ref_bytes,
+            unique_chunks: chunk_stats.unique_chunks,
+            stored_chunk_bytes: chunk_stats.stored_bytes,
+            dedup_saved_bytes,
+        })
     }
 
     /// Compute a two-stage diff between `old_version` and `new_version` using default

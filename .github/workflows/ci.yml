@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets --locked
+
+  msrv:
+    name: MSRV (Rust 1.75) & Postgres feature check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.75.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Test default workspace on MSRV
+        run: cargo test --workspace --all-targets --locked
+      - name: Check postgres feature on MSRV
+        run: cargo check --workspace --all-targets --locked --features textcas-store/postgres,textcas-cli/postgres
+
+  lint:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run clippy (postgres feature)
+        run: cargo clippy --workspace --all-targets --locked --features textcas-store/postgres,textcas-cli/postgres -- -D warnings
+
+  postgres:
+    name: PostgreSQL 17 & Cross-language Interop
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: textcas_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Apply schema and run Postgres tests
+        env:
+          TEXTCAS_TEST_PG: postgres://postgres:password@127.0.0.1:5432/textcas_test
+          TEXTCAS_TEST_ADMIN: postgres://postgres:password@127.0.0.1:5432/textcas_test
+        run: |
+          psql "$TEXTCAS_TEST_PG" -v ON_ERROR_STOP=1 -f spec/postgres.sql
+          cargo test -p textcas-store --features postgres --test postgres -- --ignored --test-threads=1
+          cargo test -p textcas-cli --features postgres --test cli_e2e postgres_cli_workflow -- --ignored
+          cargo build -p textcas-cli --features postgres --locked
+          python3 scripts/interop.py ./target/debug/textcas

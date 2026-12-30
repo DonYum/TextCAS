@@ -21,7 +21,8 @@ pub mod sqlite;
 pub use error::StoreError;
 pub use service::{GetResult, SaveOptions, SaveResult, TextCas};
 pub use traits::{
-    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ManifestDraft, ManifestStore,
+    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ChunkStoreStats,
+    DocumentSummary, ManifestDraft, ManifestStore, ScopeStats,
 };
 
 #[cfg(feature = "fs")]

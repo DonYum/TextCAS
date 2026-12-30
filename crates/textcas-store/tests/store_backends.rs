@@ -9,8 +9,8 @@ use textcas_core::{
     ManifestEntry, VersionSummary,
 };
 use textcas_store::{
-    AppendResult, ChunkStore, FsStore, InMemoryStore, ManifestDraft, ManifestStore, SaveOptions,
-    SqliteStore, StoreError, TextCas,
+    AppendResult, ChunkStore, ChunkStoreStats, DocumentSummary, FsStore, InMemoryStore,
+    ManifestDraft, ManifestStore, SaveOptions, SqliteStore, StoreError, TextCas,
 };
 use tokio::sync::Barrier;
 
@@ -102,6 +102,10 @@ impl<C: ChunkStore> ChunkStore for CountingChunkStore<C> {
 
     async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
         self.inner.has_chunk(scope_id, hash).await
+    }
+
+    async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError> {
+        self.inner.chunk_stats(scope_id).await
     }
 }
 
@@ -852,6 +856,60 @@ where
     for h in cross_handles {
         h.await.unwrap();
     }
+
+    // 13. list_documents, stats, and diff_against_text (zero writes, skips unchanged chunks)
+    let docs_a = cas.list_documents(scope_a).await.unwrap();
+    assert!(docs_a.iter().any(|d| d.doc_id == doc_id && d.latest_version == 3 && d.version_count == 3));
+    assert!(docs_a.windows(2).all(|w| w[0].doc_id < w[1].doc_id));
+    let docs_empty = cas.list_documents("never-used-scope").await.unwrap();
+    assert!(docs_empty.is_empty());
+
+    let stats_b = cas.stats(scope_b).await.unwrap();
+    assert_eq!(stats_b.scope_id, scope_b);
+    assert_eq!(stats_b.document_count, 1);
+    assert_eq!(stats_b.version_count, 1);
+    assert_eq!(stats_b.unique_chunks, 3);
+    assert!(stats_b.logical_bytes > 0);
+    assert_eq!(stats_b.dedup_saved_bytes, 0);
+
+    // Save v2 in scope_b sharing 2 chunks -> dedup_saved_bytes > 0
+    cas.save_version(scope_b, doc_id, &v2_text, SaveOptions::default())
+        .await
+        .unwrap();
+    let stats_b2 = cas.stats(scope_b).await.unwrap();
+    assert_eq!(stats_b2.document_count, 1);
+    assert_eq!(stats_b2.version_count, 2);
+    assert_eq!(stats_b2.unique_chunks, 4);
+    assert!(stats_b2.dedup_saved_bytes > 0);
+
+    // diff_against_text: identical draft loads 0 chunks from ChunkStore
+    counter.reset();
+    let draft_same = cas
+        .diff_against_text(scope_b, doc_id, Some(1), &v1_text, &DiffOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(draft_same.old_version, 1);
+    assert_eq!(draft_same.new_version, None);
+    assert_eq!(draft_same.new_label.as_deref(), Some("draft"));
+    assert!(draft_same.stats.is_identical);
+    assert_eq!(draft_same.stats.skipped_chunks, 3);
+    assert_eq!(counter.calls(), 0);
+
+    // diff_against_text: 1 changed chunk fetches ONLY the 1 old chunk (draft chunk served from memory)
+    counter.reset();
+    let draft_diff = cas
+        .diff_against_text(scope_b, doc_id, Some(1), &v2_text, &DiffOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(draft_diff.old_version, 1);
+    assert_eq!(draft_diff.new_version, None);
+    assert!(!draft_diff.stats.is_identical);
+    assert_eq!(draft_diff.stats.skipped_chunks, 2);
+    assert_eq!(counter.calls(), 1);
+    assert_eq!(counter.fetched_hashes().len(), 1);
+    // Ensure diff_against_text wrote zero versions or chunks
+    assert_eq!(cas.list_versions(scope_b, doc_id).await.unwrap().len(), 2);
+    assert_eq!(counter.put_calls(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1635,6 +1693,20 @@ impl ManifestStore for RacingUnchangedManifestStore {
     ) -> Result<Vec<VersionSummary>, StoreError> {
         Ok(vec![self.returned_manifest.summary()])
     }
+
+    async fn list_documents(&self, _scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError> {
+        Ok(vec![DocumentSummary {
+            scope_id: self.returned_manifest.scope_id.clone(),
+            doc_id: self.returned_manifest.doc_id.clone(),
+            latest_version: self.returned_manifest.version,
+            version_count: 1,
+            total_bytes: self.returned_manifest.total_bytes,
+            content_hash: self.returned_manifest.content_hash.clone(),
+            updated_at: self.returned_manifest.created_at.clone(),
+            author: self.returned_manifest.author.clone(),
+            message: self.returned_manifest.message.clone(),
+        }])
+    }
 }
 
 #[derive(Clone)]
@@ -1673,6 +1745,10 @@ impl ChunkStore for FaultyReadChunkStore {
 
     async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
         self.inner.has_chunk(scope_id, hash).await
+    }
+
+    async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError> {
+        self.inner.chunk_stats(scope_id).await
     }
 }
 
