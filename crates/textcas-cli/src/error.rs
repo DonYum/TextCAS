@@ -12,7 +12,9 @@ pub const EXIT_CODE_INTEGRITY: u8 = 5;
 #[derive(Debug)]
 pub enum CliError {
     Store(StoreError),
-    WorkspaceNotFound { searched_from: PathBuf },
+    WorkspaceNotFound {
+        searched_from: PathBuf,
+    },
     Config(String),
     InvalidArguments(String),
     #[cfg_attr(feature = "postgres", allow(dead_code))]
@@ -73,7 +75,9 @@ impl CliError {
             CliError::Store(StoreError::DocumentNotFound { .. })
             | CliError::Store(StoreError::VersionNotFound { .. })
             | CliError::WorkspaceNotFound { .. } => EXIT_CODE_NOT_FOUND,
-            CliError::Store(StoreError::Integrity(_)) => EXIT_CODE_INTEGRITY,
+            CliError::Store(StoreError::Integrity(_) | StoreError::InvalidCompression) => {
+                EXIT_CODE_INTEGRITY
+            }
             CliError::Store(StoreError::Core(core_err)) if is_integrity_error(core_err) => {
                 EXIT_CODE_INTEGRITY
             }
@@ -129,11 +133,13 @@ impl CliError {
                 "searched_from": searched_from.to_string_lossy(),
                 "message": msg,
             }),
-            CliError::Store(StoreError::Integrity(_)) => serde_json::json!({
-                "error": "integrity_error",
-                "code": code,
-                "message": msg,
-            }),
+            CliError::Store(StoreError::Integrity(_) | StoreError::InvalidCompression) => {
+                serde_json::json!({
+                    "error": "integrity_error",
+                    "code": code,
+                    "message": msg,
+                })
+            }
             CliError::Store(StoreError::Core(core_err)) if is_integrity_error(core_err) => {
                 serde_json::json!({
                     "error": "integrity_error",
@@ -153,11 +159,13 @@ impl CliError {
                 "code": code,
                 "message": msg,
             }),
-            CliError::FeatureDisabled(_) => serde_json::json!({
-                "error": "feature_disabled",
-                "code": code,
-                "message": msg,
-            }),
+            CliError::FeatureDisabled(_) | CliError::Store(StoreError::CompressionUnavailable) => {
+                serde_json::json!({
+                    "error": "feature_disabled",
+                    "code": code,
+                    "message": msg,
+                })
+            }
             _ => serde_json::json!({
                 "error": "error",
                 "code": code,

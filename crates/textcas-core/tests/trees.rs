@@ -96,3 +96,114 @@ fn utf8_and_opt_in_boundaries() {
         }
     }
 }
+
+fn version(entries: Vec<ManifestEntry>, text: &str) -> Manifest {
+    Manifest {
+        schema: 1,
+        scope_id: "s".into(),
+        doc_id: "d".into(),
+        version: 1,
+        parent_version: None,
+        restored_from: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        author: None,
+        message: None,
+        hash_alg: HashAlg::Sha256,
+        total_bytes: text.len() as u64,
+        content_hash: hash_str(HashAlg::Sha256, text),
+        entries,
+    }
+}
+
+#[test]
+fn repeated_draft_subtree_needs_no_stored_bytes() {
+    let cfg = ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        strategy: ChunkStrategy::BlankLineParagraph,
+        ..Default::default()
+    };
+    let block = format!("{}\n\n", "a".repeat(2048));
+    let draft = block.repeat(2);
+    let base = format!("{block}old");
+    let old = version(chunk_text(&base, &cfg).entries, &base);
+    let plan = plan_diff_against_text(&old, &draft, &cfg).unwrap();
+    let empty = HashMap::new();
+    assert_eq!(
+        plan.missing_hashes(cfg.hash_alg, &empty).unwrap(),
+        Vec::<ChunkHash>::new()
+    );
+    let result =
+        execute_diff_against_text(&old, &draft, &plan, &empty, &DiffOptions::default()).unwrap();
+    assert_eq!(result.stats.loaded_chunks, 0);
+    assert_eq!(result.hunks[0].old_byte_range.start, block.len() as u64);
+}
+
+#[test]
+fn shared_tree_at_depth_limit_expands_only_changed_copy() {
+    let alg = HashAlg::Sha256;
+    let mut map = HashMap::new();
+    let hash = hash_str(alg, "a\n");
+    map.insert(hash.clone(), b"a\n".to_vec());
+    let mut entry = ManifestEntry::Chunk { hash, size: 2 };
+    for depth in 1..=tree::MAX_TREE_DEPTH {
+        let bytes = format!(
+            r#"{{"depth":{depth},"entries":[{}]}}"#,
+            serde_json::to_string(&entry).unwrap()
+        )
+        .into_bytes();
+        let hash = hash_bytes(alg, &bytes);
+        map.insert(hash.clone(), bytes);
+        entry = ManifestEntry::Tree {
+            hash,
+            size: 2,
+            depth: Some(depth),
+        };
+    }
+    let old = version(
+        vec![entry.clone(), ManifestEntry::Inline { text: "b\n".into() }],
+        "a\nb\n",
+    );
+    let new = version(vec![entry.clone(), entry], "a\na\n");
+    assert_eq!(reconstruct_text(&new, &map).unwrap(), "a\na\n");
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        let plan = plan_diff(a, b).unwrap();
+        let mut fetched = HashMap::new();
+        for _ in 0..=tree::MAX_TREE_DEPTH {
+            let need = plan.missing_hashes(alg, &fetched).unwrap();
+            assert_eq!(need.len(), 1);
+            fetched.insert(need[0].clone(), map[&need[0]].clone());
+        }
+        assert!(plan.missing_hashes(alg, &fetched).unwrap().is_empty());
+        let result = execute_diff(a, b, &plan, &fetched).unwrap();
+        assert_eq!(result.hunks[0].old_byte_range, 2..4);
+        assert_eq!(result.stats.skipped_chunks, 1);
+    }
+}
+
+#[test]
+fn leaf_containing_node_json_does_not_expand_unchanged_tree() {
+    let cfg = ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        ..Default::default()
+    };
+    let text = format!("{}\n\n", "a".repeat(2048));
+    let doc = chunk_text(&text, &cfg);
+    let ManifestEntry::Tree { hash, .. } = &doc.entries[0] else {
+        panic!()
+    };
+    let bytes = &doc.chunks.iter().find(|c| &c.hash == hash).unwrap().bytes;
+    let json = std::str::from_utf8(bytes).unwrap();
+    let mut entries = doc.entries.clone();
+    entries.push(ManifestEntry::Chunk {
+        hash: hash.clone(),
+        size: bytes.len() as u64,
+    });
+    let old = version(entries, &format!("{text}{json}"));
+    let new = version(doc.entries.clone(), &text);
+    let plan = plan_diff(&old, &new).unwrap();
+    let map = HashMap::from([(hash.clone(), bytes.clone())]);
+    assert!(plan.missing_hashes(cfg.hash_alg, &map).unwrap().is_empty());
+    let result = execute_diff(&old, &new, &plan, &map).unwrap();
+    assert_eq!(result.stats.loaded_chunks, 1);
+    assert_eq!(result.hunks[0].old_entry_range, 1..2);
+}
