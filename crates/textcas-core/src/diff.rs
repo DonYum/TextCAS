@@ -451,11 +451,14 @@ struct TreePlan {
 
 type Bodies = HashMap<ChunkHash, Vec<u8>>;
 
-fn changed_depth(entries: &[ManifestEntry], required: &BTreeSet<ChunkHash>) -> u32 {
-    entries
+// Alignments select occurrences, not addresses. Two identical references
+// can be on opposite sides of a change boundary. Deduplicate only for I/O.
+fn changed_depth(entries: &[ManifestEntry], ranges: &[Range<usize>]) -> u32 {
+    ranges
         .iter()
+        .flat_map(|r| &entries[r.clone()])
         .filter_map(|entry| match entry {
-            ManifestEntry::Tree { hash, depth, .. } if required.contains(hash) => *depth,
+            ManifestEntry::Tree { depth, .. } => *depth,
             _ => None,
         })
         .max()
@@ -464,25 +467,28 @@ fn changed_depth(entries: &[ManifestEntry], required: &BTreeSet<ChunkHash>) -> u
 
 fn expand(
     entries: &mut Vec<ManifestEntry>,
-    required: &BTreeSet<ChunkHash>,
+    ranges: &[Range<usize>],
     depth: u32,
     bodies: &Bodies,
     alg: HashAlg,
 ) -> Result<(), CoreError> {
-    let mut next = Vec::new();
-    for entry in entries.drain(..) {
-        if let ManifestEntry::Tree {
-            ref hash,
-            depth: Some(d),
-            ..
-        } = entry
-        {
-            if d == depth && required.contains(hash) {
-                let bytes = bodies
-                    .get(hash)
-                    .ok_or_else(|| CoreError::MissingChunk { hash: hash.clone() })?;
-                next.extend(crate::tree::children(alg, &entry, bytes)?);
-                continue;
+    let mut next = Vec::with_capacity(entries.len());
+    let mut changed = ranges.iter().cloned().flatten().peekable();
+    for (index, entry) in entries.drain(..).enumerate() {
+        if changed.next_if_eq(&index).is_some() {
+            if let ManifestEntry::Tree {
+                ref hash,
+                depth: Some(d),
+                ..
+            } = entry
+            {
+                if d == depth {
+                    let bytes = bodies
+                        .get(hash)
+                        .ok_or_else(|| CoreError::MissingChunk { hash: hash.clone() })?;
+                    next.extend(crate::tree::children(alg, &entry, bytes)?);
+                    continue;
+                }
             }
         }
         next.push(entry);
@@ -535,8 +541,8 @@ impl TreePlan {
             trees: None,
         };
         for _ in 0..=crate::tree::MAX_TREE_DEPTH {
-            let mut left = BTreeSet::new();
-            let mut right = BTreeSet::new();
+            let mut left = Vec::new();
+            let mut right = Vec::new();
             for segment in &plan.segments {
                 if let PlanSegment::Changed {
                     old_entry_range: a,
@@ -546,25 +552,25 @@ impl TreePlan {
                 {
                     validate_entry_range("old", a, old.len())?;
                     validate_entry_range("new", b, new.len())?;
-                    collect_chunk_hashes(&old[a.clone()], &mut left);
-                    collect_chunk_hashes(&new[b.clone()], &mut right);
+                    left.push(a.clone());
+                    right.push(b.clone());
                 }
             }
             // Expand only the deepest changed level. This also aligns trees
             // across height changes before visiting their common children.
             let depth = changed_depth(&old, &left).max(changed_depth(&new, &right));
             let mut needed = BTreeSet::new();
-            for (entries, keys) in [(&old, &left), (&new, &right)] {
-                for entry in entries {
+            for (entries, ranges) in [(&old, &left), (&new, &right)] {
+                for entry in ranges.iter().flat_map(|r| &entries[r.clone()]) {
                     match entry {
                         ManifestEntry::Tree {
                             hash,
                             depth: Some(d),
                             ..
-                        } if *d == depth && keys.contains(hash) => {
+                        } if *d == depth => {
                             needed.insert(hash.clone());
                         }
-                        ManifestEntry::Chunk { hash, .. } if depth == 0 && keys.contains(hash) => {
+                        ManifestEntry::Chunk { hash, .. } if depth == 0 => {
                             needed.insert(hash.clone());
                         }
                         _ => {}
@@ -1023,16 +1029,14 @@ impl<'a> SegmentSource<'a> {
                     new_entries_start: new_entry_range.start,
                 })
             }
-            SegmentSource::Manifests { old, new, chunks } => {
-                read_manifests_trailing_partial(
-                    old,
-                    old_entry_range.clone(),
-                    new,
-                    new_entry_range.clone(),
-                    chunks,
-                    skip_bytes,
-                )
-            }
+            SegmentSource::Manifests { old, new, chunks } => read_manifests_trailing_partial(
+                old,
+                old_entry_range.clone(),
+                new,
+                new_entry_range.clone(),
+                chunks,
+                skip_bytes,
+            ),
         }
     }
 
