@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::hash::{validate_identifier, ChunkHash, HashAlg};
+use crate::hash::{validate_identifier, validate_rfc3339_timestamp, ChunkHash, HashAlg};
 
 /// Current TextCAS manifest schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -89,15 +89,22 @@ impl Manifest {
             return Err(CoreError::InvalidVersion(self.version));
         }
         if let Some(pv) = self.parent_version {
-            if pv == 0 {
-                return Err(CoreError::InvalidVersion(pv));
+            if self.version == 1 || pv != self.version - 1 {
+                return Err(CoreError::InvalidParentVersion {
+                    version: self.version,
+                    parent_version: pv,
+                });
             }
         }
         if let Some(rf) = self.restored_from {
-            if rf == 0 {
-                return Err(CoreError::InvalidVersion(rf));
+            if rf == 0 || rf >= self.version {
+                return Err(CoreError::InvalidRestoredFrom {
+                    version: self.version,
+                    restored_from: rf,
+                });
             }
         }
+        validate_rfc3339_timestamp(&self.created_at)?;
 
         let computed_bytes: u64 = self.entries.iter().map(ManifestEntry::byte_len).sum();
         if computed_bytes != self.total_bytes {
@@ -105,6 +112,40 @@ impl Manifest {
                 expected: self.total_bytes,
                 actual: computed_bytes,
             });
+        }
+        Ok(())
+    }
+
+    /// Verify that this manifest's internal identity (`scope_id`, `doc_id`, and optionally
+    /// `version`) matches the storage/query key it was retrieved under.
+    pub fn validate_identity(
+        &self,
+        expected_scope_id: &str,
+        expected_doc_id: &str,
+        expected_version: Option<u64>,
+    ) -> Result<(), CoreError> {
+        if self.scope_id != expected_scope_id {
+            return Err(CoreError::ManifestIdentityMismatch {
+                field: "scope_id",
+                expected: expected_scope_id.to_string(),
+                actual: self.scope_id.clone(),
+            });
+        }
+        if self.doc_id != expected_doc_id {
+            return Err(CoreError::ManifestIdentityMismatch {
+                field: "doc_id",
+                expected: expected_doc_id.to_string(),
+                actual: self.doc_id.clone(),
+            });
+        }
+        if let Some(ver) = expected_version {
+            if self.version != ver {
+                return Err(CoreError::ManifestIdentityMismatch {
+                    field: "version",
+                    expected: ver.to_string(),
+                    actual: self.version.to_string(),
+                });
+            }
         }
         Ok(())
     }

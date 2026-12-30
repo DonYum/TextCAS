@@ -295,5 +295,151 @@
         }
       ]
     }
-  }
+  },
+  "invalid_vectors": [
+    {
+      "name": "scope_id_exceeds_256_utf8_bytes",
+      "reason": "86 CJK characters equal 258 UTF-8 bytes (> 256 byte runtime cap)",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
+        "doc_id": "doc-1",
+        "version": 1,
+        "parent_version": null,
+        "restored_from": null,
+        "created_at": "2026-12-30T09:00:00Z",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "scope_id_contains_nul",
+      "reason": "scope_id must not contain NUL (\\u0000)",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "bad\u0000scope",
+        "doc_id": "doc-1",
+        "version": 1,
+        "parent_version": null,
+        "restored_from": null,
+        "created_at": "2026-12-30T09:00:00Z",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "parent_version_self_reference",
+      "reason": "v2 manifest cannot set parent_version = 2",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "doc-1",
+        "version": 2,
+        "parent_version": 2,
+        "restored_from": null,
+        "created_at": "2026-12-30T09:00:00Z",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "parent_version_non_linear_jump",
+      "reason": "v3 manifest must not skip v2 in v0.1 linear chain",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "doc-1",
+        "version": 3,
+        "parent_version": 1,
+        "restored_from": null,
+        "created_at": "2026-12-30T09:00:00Z",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "restored_from_future_version",
+      "reason": "v2 manifest cannot restore from v3 (>= version)",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "doc-1",
+        "version": 2,
+        "parent_version": 1,
+        "restored_from": 3,
+        "created_at": "2026-12-30T09:00:00Z",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid_created_at_timestamp",
+      "reason": "created_at must be a valid RFC 3339 date-time",
+      "manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "doc-1",
+        "version": 1,
+        "parent_version": null,
+        "restored_from": null,
+        "created_at": "bad-date",
+        "author": null,
+        "message": null,
+        "total_bytes": 6,
+        "content_hash": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "hello\n"
+          }
+        ]
+      }
+    }
+  ]
 }

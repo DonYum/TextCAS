@@ -120,3 +120,93 @@ pub fn validate_identifier(kind: &'static str, value: &str) -> Result<(), CoreEr
     }
     Ok(())
 }
+
+/// Validate an RFC 3339 date-time string (e.g. `2026-12-30T09:00:00Z` or with fractional
+/// seconds / numeric UTC offset `[+-]HH:MM`).
+pub fn validate_rfc3339_timestamp(value: &str) -> Result<(), CoreError> {
+    let err = || CoreError::InvalidTimestamp(value.to_string());
+    let bytes = value.as_bytes();
+    // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes
+    if bytes.len() < 20 {
+        return Err(err());
+    }
+
+    let parse_digits = |slice: &[u8]| -> Result<u32, CoreError> {
+        if slice.is_empty() || !slice.iter().all(|b| b.is_ascii_digit()) {
+            return Err(err());
+        }
+        let mut acc = 0u32;
+        for &b in slice {
+            acc = acc * 10 + (b - b'0') as u32;
+        }
+        Ok(acc)
+    };
+
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(err());
+    }
+
+    let year = parse_digits(&bytes[0..4])?;
+    let month = parse_digits(&bytes[5..7])?;
+    let day = parse_digits(&bytes[8..10])?;
+    let hour = parse_digits(&bytes[11..13])?;
+    let minute = parse_digits(&bytes[14..16])?;
+    let second = parse_digits(&bytes[17..19])?;
+
+    if !(1..=12).contains(&month) {
+        return Err(err());
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return Err(err()),
+    };
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return Err(err());
+    }
+
+    let mut idx = 19;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == frac_start {
+            return Err(err());
+        }
+    }
+
+    if idx >= bytes.len() {
+        return Err(err());
+    }
+
+    match bytes[idx] {
+        b'Z' | b'z' => {
+            if idx + 1 != bytes.len() {
+                return Err(err());
+            }
+        }
+        b'+' | b'-' => {
+            if idx + 6 != bytes.len() || bytes[idx + 3] != b':' {
+                return Err(err());
+            }
+            let off_h = parse_digits(&bytes[idx + 1..idx + 3])?;
+            let off_m = parse_digits(&bytes[idx + 4..idx + 6])?;
+            if off_h > 23 || off_m > 59 {
+                return Err(err());
+            }
+        }
+        _ => return Err(err()),
+    }
+
+    Ok(())
+}

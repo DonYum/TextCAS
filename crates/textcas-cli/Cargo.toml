@@ -18,4 +18,5 @@ textcas-store = { path = "../textcas-store" }
 tokio.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true

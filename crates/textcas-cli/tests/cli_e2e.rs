@@ -255,3 +255,144 @@ fn cli_e2e_fs_backend() {
     let root = dir.path().join("fs-store");
     exercise_cli_workflow("fs", root.to_str().unwrap());
 }
+
+#[test]
+fn cli_rejects_corrupt_chunk_reuse_and_mismatched_manifest_on_sqlite_and_fs() {
+    let original = "a".repeat(300);
+
+    // --- SQLite ---
+    {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("sec.db");
+        let db_str = db.to_str().unwrap();
+
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+        ]);
+        assert!(out.status.success());
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE chunks SET data = ?1 WHERE scope_id = 's1'",
+                rusqlite::params!["b".repeat(300).into_bytes()],
+            )
+            .unwrap();
+        }
+
+        // Re-saving same text must fail and NOT create v2.
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "save", "recover", "--text", &original,
+        ]);
+        assert!(!out.status.success());
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "list", "recover",
+        ]);
+        assert!(out.status.success());
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        // Tamper v2 manifest version=3 -> verify --version 2 and restore 2 must fail.
+        assert!(run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "save", "audit", "--text", "v1\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "save", "audit", "--text", "v2\n",
+        ]).status.success());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT manifest_json FROM manifests WHERE scope_id='s1' AND doc_id='audit' AND version=2",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut j: Value = serde_json::from_str(&raw).unwrap();
+            j["version"] = serde_json::json!(3);
+            conn.execute(
+                "UPDATE manifests SET manifest_json = ?1 WHERE scope_id='s1' AND doc_id='audit' AND version=2",
+                rusqlite::params![serde_json::to_string(&j).unwrap()],
+            )
+            .unwrap();
+        }
+        assert!(!run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "verify", "audit", "--version", "2",
+        ]).status.success());
+        assert!(!run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "restore", "audit", "2",
+        ]).status.success());
+    }
+
+    // --- FS ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("fs-sec");
+        let root_str = root.to_str().unwrap();
+
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+        ]);
+        assert!(out.status.success());
+        let saved: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let chunk_hash = saved["manifest"]["entries"][0]["hash"].as_str().unwrap();
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "s1");
+        let chunk_path = root
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("chunks")
+            .join(&chunk_hash[0..2])
+            .join(chunk_hash);
+        std::fs::write(&chunk_path, "b".repeat(300)).unwrap();
+
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "save", "recover", "--text", &original,
+        ]);
+        assert!(!out.status.success());
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "list", "recover",
+        ]);
+        assert!(out.status.success());
+        let list: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+
+        // Tamper v2 manifest version=3 -> verify --version 2 and restore 2 must fail.
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "save", "audit", "--text", "v1\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "save", "audit", "--text", "v2\n",
+        ]).status.success());
+        let doc_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "audit");
+        let v2_path = root
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("docs")
+            .join(doc_hash.as_str())
+            .join("v0000000002.json");
+        let mut j: Value = serde_json::from_slice(&std::fs::read(&v2_path).unwrap()).unwrap();
+        j["version"] = serde_json::json!(3);
+        std::fs::write(&v2_path, serde_json::to_vec_pretty(&j).unwrap()).unwrap();
+
+        assert!(!run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "verify", "audit", "--version", "2",
+        ]).status.success());
+        assert!(!run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "restore", "audit", "2",
+        ]).status.success());
+    }
+}

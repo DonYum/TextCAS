@@ -43,11 +43,12 @@ cargo test --workspace --all-targets
 Run the CLI (`--backend sqlite` or `--backend fs`):
 
 ```bash
-# Save two versions under a tenant scope
-cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme save charter.md --file docs/design-discussion.md -m "v1"
+# Save v1 and a modified v2 under the same tenant scope and doc_id
+cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme save charter.md --text $'# Charter\n\nInitial version.\n' -m "v1"
+cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme save charter.md --text $'# Charter\n\nUpdated version with audit rules.\n' -m "v2"
 cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme list charter.md
 
-# Diff, restore (append-only new version), verify, and inspect manifest
+# Diff v1 -> v2, restore v1 (appends v3), verify all versions, and inspect latest manifest
 cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme diff charter.md 1 2
 cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme restore charter.md 1
 cargo run -p textcas-cli -- --store /tmp/demo.db --scope acme verify charter.md

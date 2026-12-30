@@ -18,7 +18,9 @@ pub use diff::{
     DiffPlanStats, DiffResult, DiffStats, PlanSegment,
 };
 pub use error::CoreError;
-pub use hash::{hash_bytes, hash_str, validate_identifier, ChunkHash, HashAlg};
+pub use hash::{
+    hash_bytes, hash_str, validate_identifier, validate_rfc3339_timestamp, ChunkHash, HashAlg,
+};
 pub use manifest::{Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION};
 pub use reconstruct::{
     reconstruct_text, required_chunk_hashes, verify_chunk, verify_manifest_integrity, VerifyReport,

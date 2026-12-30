@@ -31,13 +31,15 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "description": "Tenant or workspace isolation scope identifier."
+      "pattern": "^[^\\u0000]+$",
+      "description": "Tenant or workspace isolation scope identifier (no NUL; JSON Schema maxLength bounds code points, and implementations MUST additionally enforce 1..=256 UTF-8 bytes)."
     },
     "doc_id": {
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "description": "Document or object identifier unique within scope_id."
+      "pattern": "^[^\\u0000]+$",
+      "description": "Document or object identifier unique within scope_id (no NUL; JSON Schema maxLength bounds code points, and implementations MUST additionally enforce 1..=256 UTF-8 bytes)."
     },
     "version": {
       "type": "integer",

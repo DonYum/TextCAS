@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use textcas_core::{
-    hash_bytes, validate_identifier, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
-    VersionSummary, SCHEMA_VERSION,
+    validate_identifier, verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest, VersionSummary,
+    SCHEMA_VERSION,
 };
 
 use crate::error::StoreError;
@@ -37,20 +37,32 @@ impl ChunkStore for InMemoryStore {
     ) -> Result<usize, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         for chunk in chunks {
-            let actual = hash_bytes(HashAlg::Sha256, &chunk.bytes);
-            if actual != chunk.hash {
-                return Err(CoreError::HashMismatch {
-                    expected: chunk.hash.clone(),
-                    actual,
-                }
-                .into());
-            }
+            let _ = verify_chunk(
+                HashAlg::Sha256,
+                &chunk.hash,
+                chunk.bytes.len() as u64,
+                &chunk.bytes,
+            )?;
         }
 
         let mut guard = self
             .inner
             .write()
             .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+
+        // Verify all existing chunks before mutating so corrupted records fail atomically.
+        for chunk in chunks {
+            let key = ChunkKey::new(scope_id, chunk.hash.clone());
+            if let Some(existing) = guard.chunks.get(&key) {
+                let _ = verify_chunk(
+                    HashAlg::Sha256,
+                    &chunk.hash,
+                    chunk.bytes.len() as u64,
+                    existing,
+                )?;
+            }
+        }
+
         let mut inserted = 0usize;
         for chunk in chunks {
             let key = ChunkKey::new(scope_id, chunk.hash.clone());
@@ -154,6 +166,10 @@ impl ManifestStore for InMemoryStore {
             .get(&(scope_id.to_string(), doc_id.to_string()))
             .and_then(|list| list.iter().find(|m| m.version == version))
             .cloned();
+        if let Some(ref manifest) = found {
+            manifest.validate_structure()?;
+            manifest.validate_identity(scope_id, doc_id, Some(version))?;
+        }
         Ok(found)
     }
 
@@ -173,6 +189,10 @@ impl ManifestStore for InMemoryStore {
             .get(&(scope_id.to_string(), doc_id.to_string()))
             .and_then(|list| list.last())
             .cloned();
+        if let Some(ref manifest) = found {
+            manifest.validate_structure()?;
+            manifest.validate_identity(scope_id, doc_id, None)?;
+        }
         Ok(found)
     }
 
@@ -187,11 +207,17 @@ impl ManifestStore for InMemoryStore {
             .inner
             .read()
             .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-        let summaries = guard
+        let mut summaries = Vec::new();
+        if let Some(list) = guard
             .manifests
             .get(&(scope_id.to_string(), doc_id.to_string()))
-            .map(|list| list.iter().map(Manifest::summary).collect())
-            .unwrap_or_default();
+        {
+            for manifest in list {
+                manifest.validate_structure()?;
+                manifest.validate_identity(scope_id, doc_id, None)?;
+                summaries.push(manifest.summary());
+            }
+        }
         Ok(summaries)
     }
 }

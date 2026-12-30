@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use textcas_core::{
     chunk_text, execute_diff, plan_diff, reconstruct_text, required_chunk_hashes,
-    validate_identifier, verify_manifest_integrity, ChunkConfig, DiffResult, Manifest,
-    VerifyReport, VersionSummary,
+    validate_identifier, validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig,
+    CoreError, DiffResult, Manifest, VerifyReport, VersionSummary,
 };
 
 use crate::error::StoreError;
@@ -80,6 +80,8 @@ where
     ) -> Result<SaveResult, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         validate_identifier("doc_id", doc_id)?;
+        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
+        validate_rfc3339_timestamp(&created_at)?;
 
         let chunked = chunk_text(text, &self.chunk_config);
         let unique_chunk_count = chunked.chunks.len();
@@ -90,7 +92,6 @@ where
         };
         let chunks_reused = unique_chunk_count.saturating_sub(chunks_written);
 
-        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
         let draft = ManifestDraft {
             hash_alg: self.chunk_config.hash_alg,
             scope_id: scope_id.to_string(),
@@ -122,14 +123,18 @@ where
     ) -> Result<Manifest, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         validate_identifier("doc_id", doc_id)?;
-        self.manifests
+        let manifest = self
+            .manifests
             .get_manifest(scope_id, doc_id, version)
             .await?
             .ok_or_else(|| StoreError::VersionNotFound {
                 scope_id: scope_id.to_string(),
                 doc_id: doc_id.to_string(),
                 version,
-            })
+            })?;
+        manifest.validate_structure()?;
+        manifest.validate_identity(scope_id, doc_id, Some(version))?;
+        Ok(manifest)
     }
 
     /// Fetch and reconstruct a specific version, verifying chunk integrity and `content_hash`.
@@ -140,7 +145,7 @@ where
         version: u64,
     ) -> Result<GetResult, StoreError> {
         let manifest = self.get_manifest(scope_id, doc_id, version).await?;
-        let text = self.reconstruct_for_manifest(&manifest).await?;
+        let text = self.reconstruct_for_manifest(scope_id, &manifest).await?;
         Ok(GetResult { manifest, text })
     }
 
@@ -160,7 +165,9 @@ where
                 scope_id: scope_id.to_string(),
                 doc_id: doc_id.to_string(),
             })?;
-        let text = self.reconstruct_for_manifest(&manifest).await?;
+        manifest.validate_structure()?;
+        manifest.validate_identity(scope_id, doc_id, None)?;
+        let text = self.reconstruct_for_manifest(scope_id, &manifest).await?;
         Ok(GetResult { manifest, text })
     }
 
@@ -172,7 +179,24 @@ where
     ) -> Result<Vec<VersionSummary>, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         validate_identifier("doc_id", doc_id)?;
-        self.manifests.list_manifests(scope_id, doc_id).await
+        let summaries = self.manifests.list_manifests(scope_id, doc_id).await?;
+        for s in &summaries {
+            if s.scope_id != scope_id {
+                return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                    field: "scope_id",
+                    expected: scope_id.to_string(),
+                    actual: s.scope_id.clone(),
+                }));
+            }
+            if s.doc_id != doc_id {
+                return Err(StoreError::from(CoreError::ManifestIdentityMismatch {
+                    field: "doc_id",
+                    expected: doc_id.to_string(),
+                    actual: s.doc_id.clone(),
+                }));
+            }
+        }
+        Ok(summaries)
     }
 
     /// Compute a two-stage diff between `old_version` and `new_version`.
@@ -209,6 +233,9 @@ where
         target_version: u64,
         opts: SaveOptions,
     ) -> Result<Manifest, StoreError> {
+        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
+        validate_rfc3339_timestamp(&created_at)?;
+
         let target = self.get_manifest(scope_id, doc_id, target_version).await?;
         // Verify all referenced chunks are intact before recording the restored version.
         let required = required_chunk_hashes(&target)?;
@@ -219,15 +246,14 @@ where
         };
         let _ = verify_manifest_integrity(&target, &chunks)?;
 
-        let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
         let message = opts
             .message
             .or_else(|| Some(format!("restore version {}", target_version)));
 
         let draft = ManifestDraft {
             hash_alg: target.hash_alg,
-            scope_id: target.scope_id,
-            doc_id: target.doc_id,
+            scope_id: scope_id.to_string(),
+            doc_id: doc_id.to_string(),
             restored_from: Some(target_version),
             created_at,
             author: opts.author,
@@ -257,12 +283,16 @@ where
         Ok(verify_manifest_integrity(&manifest, &chunks)?)
     }
 
-    async fn reconstruct_for_manifest(&self, manifest: &Manifest) -> Result<String, StoreError> {
+    async fn reconstruct_for_manifest(
+        &self,
+        scope_id: &str,
+        manifest: &Manifest,
+    ) -> Result<String, StoreError> {
         let required = required_chunk_hashes(manifest)?;
         let chunks = if required.is_empty() {
             HashMap::new()
         } else {
-            self.chunks.get_chunks(&manifest.scope_id, &required).await?
+            self.chunks.get_chunks(scope_id, &required).await?
         };
         Ok(reconstruct_text(manifest, &chunks)?)
     }
