@@ -16,6 +16,25 @@ This directory is the language-neutral single source of truth (SSOT) for **TextC
 - **Chunk Hash**: `sha256(utf8_bytes(chunk_text))` — raw UTF-8 bytes of the chunk payload, with no prefix, trailing newline normalization, or framing.
 - **Content Hash (`content_hash`)**: `sha256(utf8_bytes(full_reconstructed_text))` — raw UTF-8 bytes of the full document text produced by concatenating all manifest entries in order. For an empty document (`""`), `total_bytes = 0`, `entries = []`, and `content_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"`.
 
+### Content identity assumption
+
+Schema 1 accepts the negligible risk of accidental collisions in full SHA-256
+digests. Within a scope, one `(scope_id, hash)` identifies one immutable byte
+sequence. For a tree this is the canonical node encoding, while its `size`
+counts the expanded text bytes. For a document, the equality check uses
+`(hash_alg, total_bytes, content_hash)`.
+
+This assumption lets stores reuse a single payload per key and lets Diff skip
+unchanged chunks and subtrees without fetching them. Schema 1 has no secondary
+key for distinct payloads with the same digest. A collision could cause an
+incorrect reuse or hide an edit. An empty Diff therefore does not certify the
+integrity of stored data.
+
+All scope and integrity checks still apply. Verify stored bytes before reuse
+as required in §1 and validate reconstructed text as specified in §4. If two
+payloads for the same scoped key are known to differ, treat that as an
+integrity error. No extra read is required solely to rule out a collision.
+
 ## 3. Manifest Schema (`schema = 1`)
 
 See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
