@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -12,10 +12,10 @@ use crate::error::StoreError;
 use crate::service::{SaveOptions, SaveResult};
 use crate::time::{sub_duration, utc_now_rfc3339, utc_now_unix_nanos};
 use crate::traits::{
-    collect_reachable_chunks_sync, normalize_chunks_for_write, AppendResult, AtomicGc,
-    AtomicWriter, ChunkKey, ChunkMaintenance, ChunkStore, ChunkStoreStats, DocumentSummary,
-    GcOptions, GcReport, ImportManifestOutcome, ManifestDraft, ManifestMaintenance, ManifestStore,
-    StoredChunkMeta,
+    check_combined_version_continuity, collect_reachable_chunks_sync, normalize_chunks_for_write,
+    AppendResult, AtomicGc, AtomicWriter, ChunkKey, ChunkMaintenance, ChunkStore, ChunkStoreStats,
+    DocumentSummary, GcOptions, GcReport, ImportManifestOutcome, ManifestDraft,
+    ManifestMaintenance, ManifestStore, StoredChunkMeta,
 };
 
 #[derive(Debug, Clone)]
@@ -637,6 +637,104 @@ impl AtomicGc for InMemoryStore {
             reclaimed_bytes,
             dry_run: false,
         })
+    }
+
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64), StoreError> {
+        validate_identifier("scope_id", target_scope)?;
+        let normalized = normalize_chunks_for_write(chunks)?;
+        for m in manifests {
+            m.validate_structure()?;
+            m.validate_identity(target_scope, &m.doc_id, Some(m.version))?;
+        }
+
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+
+        // Pre-flight version continuity & conflict checks before mutating.
+        let mut incoming_by_doc: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for m in manifests {
+            incoming_by_doc
+                .entry(m.doc_id.as_str())
+                .or_default()
+                .push(m.version);
+        }
+        for (doc_id, inc) in &incoming_by_doc {
+            if let Some(existing) = guard
+                .manifests
+                .get(&(target_scope.to_string(), (*doc_id).to_string()))
+            {
+                let existing_vers: Vec<u64> = existing.iter().map(|m| m.version).collect();
+                check_combined_version_continuity(target_scope, doc_id, &existing_vers, inc)?;
+            }
+        }
+        for m in manifests {
+            if let Some(list) = guard
+                .manifests
+                .get(&(target_scope.to_string(), m.doc_id.clone()))
+            {
+                if let Some(existing) = list.iter().find(|e| e.version == m.version) {
+                    if existing != m {
+                        return Err(StoreError::Integrity(format!(
+                            "import conflict: {}/{} v{} already exists with different content or metadata",
+                            target_scope, m.doc_id, m.version
+                        )));
+                    }
+                }
+            }
+        }
+        for chunk in &normalized {
+            let ck = ChunkKey::new(target_scope, chunk.hash.clone());
+            if let Some(existing) = guard.chunks.get(&ck) {
+                let _ = verify_chunk(
+                    HashAlg::Sha256,
+                    &chunk.hash,
+                    chunk.bytes.len() as u64,
+                    &crate::codec::decode(&chunk.hash, existing.bytes.clone())?,
+                )?;
+            }
+        }
+
+        let now = utc_now_unix_nanos();
+        let mut chunks_written = 0u64;
+        for chunk in &normalized {
+            let ck = ChunkKey::new(target_scope, chunk.hash.clone());
+            match guard.chunks.entry(ck) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(StoredChunk {
+                        bytes: crate::codec::encode(&chunk.bytes, compress)?,
+                        created_at_unix: now,
+                    });
+                    chunks_written += 1;
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    e.get_mut().created_at_unix = now;
+                }
+            }
+        }
+
+        let mut inserted = 0u64;
+        let mut skipped = 0u64;
+        for m in manifests {
+            let key = (target_scope.to_string(), m.doc_id.clone());
+            let list = guard.manifests.entry(key).or_default();
+            if list.iter().any(|e| e.version == m.version) {
+                skipped += 1;
+            } else {
+                list.push(m.clone());
+                list.sort_by_key(|e| e.version);
+                inserted += 1;
+            }
+        }
+
+        Ok((chunks_written, inserted, skipped))
     }
 }
 

@@ -1,5 +1,5 @@
 //! PostgreSQL reference store. Install spec/postgres.sql before connecting.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -16,8 +16,8 @@ use crate::time::{
     sub_duration, system_time_to_unix_nanos, unix_nanos_to_system_time, utc_now_rfc3339,
 };
 use crate::traits::{
-    AtomicGc, AtomicWriter, ChunkMaintenance, GcOptions, GcReport, ImportManifestOutcome,
-    ManifestMaintenance, StoredChunkMeta,
+    check_combined_version_continuity, AtomicGc, AtomicWriter, ChunkMaintenance, GcOptions,
+    GcReport, ImportManifestOutcome, ManifestMaintenance, StoredChunkMeta,
 };
 use crate::{
     ChunkStore, ChunkStoreStats, DocumentSummary, ManifestDraft, ManifestStore, SaveOptions,
@@ -747,6 +747,129 @@ impl AtomicGc for PostgresStore {
             reclaimed_bytes,
             dry_run: false,
         })
+    }
+
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64)> {
+        validate_identifier("scope_id", target_scope)?;
+        let normalized = crate::normalize_chunks_for_write(chunks)?;
+        for m in manifests {
+            m.validate_structure()?;
+            m.validate_identity(target_scope, &m.doc_id, Some(m.version))?;
+        }
+
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        // Shared scope lock blocks concurrent GC on `target_scope` until ALL chunks and ALL
+        // manifests commit atomically, while allowing concurrent non-GC writers on other docs.
+        lock_scope_shared(&tx, target_scope).await?;
+
+        // Lock every target document in ascending `doc_id` order to avoid AB-BA deadlocks.
+        let mut incoming_by_doc: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for m in manifests {
+            incoming_by_doc
+                .entry(m.doc_id.as_str())
+                .or_default()
+                .push(m.version);
+        }
+        for (doc_id, inc) in &incoming_by_doc {
+            tx.query_one(
+                "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+                &[&target_scope, doc_id],
+            )
+            .await?;
+            let rows = tx
+                .query(
+                    "SELECT version FROM textcas_manifests
+                     WHERE scope_id = $1 AND doc_id = $2 ORDER BY version ASC",
+                    &[&target_scope, doc_id],
+                )
+                .await?;
+            let mut existing_vers = Vec::with_capacity(rows.len());
+            for row in rows {
+                let v: i64 = row.try_get(0)?;
+                if v >= 1 {
+                    existing_vers.push(v as u64);
+                }
+            }
+            check_combined_version_continuity(target_scope, doc_id, &existing_vers, inc)?;
+        }
+
+        // Pre-flight conflict check before writing any chunks or manifests.
+        let mut existing_flags = Vec::with_capacity(manifests.len());
+        for m in manifests {
+            if let Some(existing) =
+                fetch(&*tx, &m.scope_id, &m.doc_id, Some(m.version)).await?
+            {
+                if existing != *m {
+                    return Err(StoreError::Integrity(format!(
+                        "import conflict: {}/{} v{} already exists with different content or metadata",
+                        m.scope_id, m.doc_id, m.version
+                    )));
+                }
+                existing_flags.push(true);
+            } else {
+                existing_flags.push(false);
+            }
+        }
+
+        // Write chunks in ascending hash order in bounded batches and verify any reused bodies.
+        let mut chunks_written = 0u64;
+        for batch in normalized.chunks(500) {
+            let inserted = write_chunks(&tx, target_scope, batch, compress).await?;
+            if inserted < batch.len() {
+                let hashes: Vec<_> = batch.iter().map(|c| c.hash.clone()).collect();
+                let stored = read_chunks(&*tx, target_scope, &hashes).await?;
+                for c in batch {
+                    if !stored.contains_key(&c.hash) {
+                        return Err(CoreError::MissingChunk {
+                            hash: c.hash.clone(),
+                        }
+                        .into());
+                    }
+                }
+            }
+            chunks_written += inserted as u64;
+        }
+
+        let mut inserted = 0u64;
+        let mut skipped = 0u64;
+        for (m, already_exists) in manifests.iter().zip(existing_flags.into_iter()) {
+            if already_exists {
+                skipped += 1;
+                continue;
+            }
+            let ver_i64 = bigint(m.version)?;
+            let parent_i64 = m.parent_version.map(bigint).transpose()?;
+            let restored_i64 = m.restored_from.map(bigint).transpose()?;
+            tx.execute(
+                "INSERT INTO textcas_manifests
+                 (scope_id, doc_id, version, parent_version, restored_from, manifest)
+                 VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)",
+                &[
+                    &m.scope_id,
+                    &m.doc_id,
+                    &ver_i64,
+                    &parent_i64,
+                    &restored_i64,
+                    &serde_json::to_string(m)?,
+                ],
+            )
+            .await?;
+            inserted += 1;
+        }
+
+        tx.commit().await?;
+        Ok((chunks_written, inserted, skipped))
     }
 }
 

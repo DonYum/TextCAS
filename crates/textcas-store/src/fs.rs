@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use textcas_core::{
@@ -17,10 +17,10 @@ use crate::error::StoreError;
 use crate::service::{SaveOptions, SaveResult};
 use crate::time::{sub_duration, system_time_to_unix_nanos, utc_now_rfc3339, utc_now_unix_nanos};
 use crate::traits::{
-    collect_reachable_chunks_sync, normalize_chunks_for_write, AppendResult, AtomicGc,
-    AtomicWriter, ChunkMaintenance, ChunkStore, ChunkStoreStats, DocumentSummary, GcOptions,
-    GcReport, ImportManifestOutcome, ManifestDraft, ManifestMaintenance, ManifestStore,
-    StoredChunkMeta,
+    check_combined_version_continuity, collect_reachable_chunks_sync, normalize_chunks_for_write,
+    AppendResult, AtomicGc, AtomicWriter, ChunkMaintenance, ChunkStore, ChunkStoreStats,
+    DocumentSummary, GcOptions, GcReport, ImportManifestOutcome, ManifestDraft,
+    ManifestMaintenance, ManifestStore, StoredChunkMeta,
 };
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +34,144 @@ fn shared_root_lock(canonical_root: &Path) -> Arc<Mutex<()>> {
             .entry(canonical_root.to_path_buf())
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     )
+}
+
+struct OsFileLock {
+    file: fs::File,
+}
+
+impl OsFileLock {
+    fn lock_exclusive(path: &Path) -> Result<Self, StoreError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const LOCK_EX: i32 = 2;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            let fd = file.as_raw_fd();
+            loop {
+                let rc = unsafe { flock(fd, LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != ErrorKind::Interrupted {
+                    return Err(StoreError::Io(err));
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut std::ffi::c_void,
+            }
+            extern "system" {
+                fn LockFileEx(
+                    h_file: *mut std::ffi::c_void,
+                    dw_flags: u32,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_lock_low: u32,
+                    n_number_of_bytes_to_lock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK,
+                    0,
+                    1,
+                    0,
+                    &mut overlapped,
+                )
+            };
+            if ok == 0 {
+                return Err(StoreError::Io(std::io::Error::last_os_error()));
+            }
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for OsFileLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const LOCK_UN: i32 = 8;
+            extern "C" {
+                fn flock(fd: i32, operation: i32) -> i32;
+            }
+            let _ = unsafe { flock(self.file.as_raw_fd(), LOCK_UN) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[repr(C)]
+            struct Overlapped {
+                internal: usize,
+                internal_high: usize,
+                offset: u32,
+                offset_high: u32,
+                h_event: *mut std::ffi::c_void,
+            }
+            extern "system" {
+                fn UnlockFileEx(
+                    h_file: *mut std::ffi::c_void,
+                    dw_reserved: u32,
+                    n_number_of_bytes_to_unlock_low: u32,
+                    n_number_of_bytes_to_unlock_high: u32,
+                    lp_overlapped: *mut Overlapped,
+                ) -> i32;
+            }
+            let mut overlapped = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            };
+            let _ = unsafe { UnlockFileEx(self.file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+        }
+    }
+}
+
+struct FsLockGuard<'a> {
+    // Dropped first (releases OS lock before releasing in-process mutex).
+    _os_lock: OsFileLock,
+    _thread_guard: std::sync::MutexGuard<'a, ()>,
+}
+
+fn bump_file_mtime(path: &Path) {
+    let now = SystemTime::now();
+    let target_time = match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(prev) if prev >= now => prev + Duration::from_millis(1),
+        _ => now,
+    };
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        let _ = file.set_modified(target_time);
+    }
 }
 
 /// Local filesystem backend for [`ManifestStore`] and [`ChunkStore`].
@@ -62,6 +200,21 @@ impl FsStore {
             root: Arc::new(root_path),
             identity,
             write_lock,
+        })
+    }
+
+    /// Acquire both the in-process shared mutex and the OS-level cross-process file lock on
+    /// `<root>/.lock`, serializing writes, imports, deletes, and GC across threads AND processes.
+    fn lock_exclusive(&self) -> Result<FsLockGuard<'_>, StoreError> {
+        let thread_guard = self
+            .write_lock
+            .lock()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        fs::create_dir_all(self.root.as_path())?;
+        let os_lock = OsFileLock::lock_exclusive(&self.root.join(".lock"))?;
+        Ok(FsLockGuard {
+            _os_lock: os_lock,
+            _thread_guard: thread_guard,
         })
     }
 
@@ -119,11 +272,8 @@ impl FsStore {
             }
         }
 
-        let now = SystemTime::now();
         for path in reused_paths {
-            if let Ok(file) = OpenOptions::new().write(true).open(&path) {
-                let _ = file.set_modified(now);
-            }
+            bump_file_mtime(&path);
         }
 
         let mut inserted = 0usize;
@@ -138,9 +288,7 @@ impl FsStore {
                     chunk.bytes.len() as u64,
                     &crate::codec::decode(&chunk.hash, existing)?,
                 )?;
-                if let Ok(file) = OpenOptions::new().write(true).open(&target) {
-                    let _ = file.set_modified(SystemTime::now());
-                }
+                bump_file_mtime(&target);
             }
         }
         Ok(inserted)
@@ -440,10 +588,7 @@ impl ChunkStore for FsStore {
             if payloads.is_empty() {
                 return Ok(0);
             }
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             this.write_chunks_locked(&scope, &payloads, compress)
         })
         .await
@@ -549,10 +694,7 @@ impl AtomicWriter for FsStore {
         let payloads = chunks.to_vec();
         tokio::task::spawn_blocking(move || {
             let normalized = normalize_chunks_for_write(&payloads)?;
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
 
             let doc_dir = this.doc_dir(&draft.scope_id, &draft.doc_id);
             let versions = scan_doc_versions(&doc_dir)?;
@@ -620,10 +762,7 @@ impl AtomicWriter for FsStore {
         let scope = scope_id.to_string();
         let doc = doc_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let target_path = this.manifest_path(&scope, &doc, target_version);
             let bytes = match fs::read(&target_path) {
                 Ok(b) => b,
@@ -680,10 +819,7 @@ impl ManifestStore for FsStore {
 
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             this.append_manifest_locked(draft)
         })
         .await
@@ -847,10 +983,7 @@ impl AtomicGc for FsStore {
         let this = self.clone();
         let scope = scope_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
 
             let gc_start = utc_now_unix_nanos();
             let cutoff = if opts.min_age.is_zero() {
@@ -922,6 +1055,18 @@ impl AtomicGc for FsStore {
             let mut reclaimed_chunks = 0u64;
             let mut reclaimed_bytes = 0u64;
             for (path, size) in candidates {
+                if let Some(cut) = cutoff {
+                    match fs::metadata(&path) {
+                        Ok(meta) => {
+                            let modified_unix = system_time_to_unix_nanos(meta.modified()?);
+                            if modified_unix > cut {
+                                continue;
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        Err(e) => return Err(StoreError::Io(e)),
+                    }
+                }
                 match fs::remove_file(&path) {
                     Ok(()) => {
                         reclaimed_chunks += 1;
@@ -946,6 +1091,82 @@ impl AtomicGc for FsStore {
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
     }
+
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64), StoreError> {
+        validate_identifier("scope_id", target_scope)?;
+        let this = self.clone();
+        let scope = target_scope.to_string();
+        let payloads = chunks.to_vec();
+        let manifests = manifests.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let normalized = normalize_chunks_for_write(&payloads)?;
+            for m in &manifests {
+                m.validate_structure()?;
+                m.validate_identity(&scope, &m.doc_id, Some(m.version))?;
+            }
+
+            let _guard = this.lock_exclusive()?;
+
+            // Pre-flight version continuity & conflict checks under cross-process lock.
+            let mut incoming_by_doc: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+            for m in &manifests {
+                incoming_by_doc
+                    .entry(m.doc_id.as_str())
+                    .or_default()
+                    .push(m.version);
+            }
+            for (doc_id, inc) in &incoming_by_doc {
+                let doc_dir = this.doc_dir(&scope, doc_id);
+                let existing_vers = scan_doc_versions(&doc_dir)?;
+                check_combined_version_continuity(&scope, doc_id, &existing_vers, inc)?;
+            }
+            for m in &manifests {
+                let target = this.manifest_path(&m.scope_id, &m.doc_id, m.version);
+                if target.exists() {
+                    let bytes = fs::read(&target)?;
+                    let existing = decode_stored_manifest(&bytes, &target)?;
+                    existing.validate_structure()?;
+                    existing.validate_identity(&m.scope_id, &m.doc_id, Some(m.version))?;
+                    if existing != *m {
+                        return Err(StoreError::Integrity(format!(
+                            "import conflict: {}/{} v{} already exists with different content or metadata",
+                            m.scope_id, m.doc_id, m.version
+                        )));
+                    }
+                }
+            }
+
+            let chunks_written = this.write_chunks_locked(&scope, &normalized, compress)? as u64;
+
+            let mut inserted = 0u64;
+            let mut skipped = 0u64;
+            for m in &manifests {
+                let target = this.manifest_path(&m.scope_id, &m.doc_id, m.version);
+                if target.exists() {
+                    skipped += 1;
+                    continue;
+                }
+                let doc_dir = this.doc_dir(&m.scope_id, &m.doc_id);
+                fs::create_dir_all(doc_dir)?;
+                let payload = serde_json::to_vec_pretty(m)?;
+                if atomic_create_immutable(&target, &payload)? {
+                    inserted += 1;
+                } else {
+                    skipped += 1;
+                }
+            }
+
+            Ok((chunks_written, inserted, skipped))
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
 }
 
 #[async_trait]
@@ -965,10 +1186,7 @@ impl ManifestMaintenance for FsStore {
         let scope = scope_id.to_string();
         let doc = doc_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let doc_dir = this.doc_dir(&scope, &doc);
             let versions = scan_doc_versions(&doc_dir)?;
             if versions.is_empty() {
@@ -991,10 +1209,7 @@ impl ManifestMaintenance for FsStore {
         let this = self.clone();
         let scope = scope_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let scope_dir = this.scope_dir(&scope);
             let docs_dir = scope_dir.join("docs");
             if !docs_dir.exists() {
@@ -1041,10 +1256,7 @@ impl ManifestMaintenance for FsStore {
         let doc = doc_id.to_string();
         let versions = versions.to_vec();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let doc_dir = this.doc_dir(&scope, &doc);
             let mut deleted = 0u64;
             for v in versions {
@@ -1156,10 +1368,7 @@ impl ManifestMaintenance for FsStore {
         let this = self.clone();
         let manifest = manifest.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let target = this.manifest_path(&manifest.scope_id, &manifest.doc_id, manifest.version);
             if target.exists() {
                 let bytes = fs::read(&target)?;
@@ -1260,10 +1469,7 @@ impl ChunkMaintenance for FsStore {
         let scope = scope_id.to_string();
         let hashes = hashes.to_vec();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let mut deleted_chunks = 0u64;
             let mut deleted_bytes = 0u64;
             for hash in hashes {
@@ -1302,10 +1508,7 @@ impl ChunkMaintenance for FsStore {
         let this = self.clone();
         let scope = scope_id.to_string();
         tokio::task::spawn_blocking(move || {
-            let _guard = this
-                .write_lock
-                .lock()
-                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            let _guard = this.lock_exclusive()?;
             let scope_dir = this.scope_dir(&scope);
             let chunks_dir = scope_dir.join("chunks");
             if !chunks_dir.exists() {

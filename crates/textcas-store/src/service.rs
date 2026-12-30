@@ -933,16 +933,27 @@ where
             }
         }
 
-        // Split-backend fallback (`M != C`): snapshot chunks first, mark with strict tree
-        // verification, and re-check live manifests right before sweeping.
-        let gc_start = utc_now_unix_nanos();
-        let cutoff = if opts.min_age.is_zero() {
-            None
+        // Split-backend fallback (`M != C`):
+        // 1. Snapshot candidate chunks first.
+        // 2. Anchor `sweep_cutoff` strictly BEFORE mark phase (always `Some(...)`, never `None`
+        //    even when `min_age == 0`) so any concurrent writer that calls `put_chunks` (which
+        //    refreshes chunk mtime / created_at) AFTER chunk snapshot and BEFORE `delete_chunks`
+        //    is protected atomically by the chunk store's timestamp check.
+        // 3. Mark manifests with strict tree verification, re-check manifests right before sweep,
+        //    and delete only chunks still older than `sweep_cutoff`.
+        let stored_chunks = self.chunks.list_scope_chunks(scope_id).await?;
+        let gc_mark_start = utc_now_unix_nanos();
+        let sweep_cutoff = if opts.min_age.is_zero() {
+            let max_seen = stored_chunks
+                .iter()
+                .map(|c| c.created_at_unix)
+                .max()
+                .unwrap_or((i64::MIN, 0));
+            gc_mark_start.max(max_seen)
         } else {
-            Some(sub_duration(gc_start, opts.min_age))
+            sub_duration(gc_mark_start, opts.min_age)
         };
 
-        let stored_chunks = self.chunks.list_scope_chunks(scope_id).await?;
         let manifests = self.manifests.list_scope_manifests(scope_id).await?;
         let scanned_manifests = manifests.len() as u64;
         let reachable = self
@@ -955,10 +966,8 @@ where
             if reachable.contains(&chunk.hash) {
                 continue;
             }
-            if let Some(cut) = cutoff {
-                if chunk.created_at_unix > cut {
-                    continue;
-                }
+            if chunk.created_at_unix > sweep_cutoff {
+                continue;
             }
             candidates.push(chunk.hash.clone());
             candidate_bytes += chunk.size;
@@ -994,7 +1003,7 @@ where
 
         let (reclaimed_chunks, reclaimed_bytes) = self
             .chunks
-            .delete_chunks(scope_id, &candidates, cutoff)
+            .delete_chunks(scope_id, &candidates, Some(sweep_cutoff))
             .await?;
 
         Ok(GcReport {

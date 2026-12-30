@@ -520,7 +520,43 @@ where
         }
     }
 
-    // Pre-flight check against existing manifests in target store BEFORE mutating storage.
+    // Prepare chunks (ascending hash order) and manifests ((doc_id, version) ascending).
+    let chunk_payloads: Vec<ChunkPayload> = archive_chunks
+        .into_iter()
+        .map(|(hash, bytes)| ChunkPayload { hash, bytes })
+        .collect();
+    let chunks_verified = chunk_payloads.len() as u64;
+    manifests.sort_by(|a, b| a.doc_id.cmp(&b.doc_id).then_with(|| a.version.cmp(&b.version)));
+
+    // Atomic single-backend import: writes ALL chunks and ALL manifests inside one transaction /
+    // lock so concurrent GC (even with min_age = 0) can never reclaim in-flight archive chunks.
+    if cas.manifest_store().storage_identity().is_some()
+        && cas.manifest_store().storage_identity() == cas.chunk_store().storage_identity()
+    {
+        if let Some(atomic) = cas.manifest_store().atomic_gc() {
+            let (chunks_written, manifests_inserted, manifests_skipped) = atomic
+                .atomic_import(
+                    &target_scope_id,
+                    &chunk_payloads,
+                    &manifests,
+                    cas.chunk_store().compress_writes(),
+                )
+                .await?;
+            let chunks_reused = chunks_verified.saturating_sub(chunks_written);
+            return Ok(ImportReport {
+                source_scope_id,
+                target_scope_id,
+                documents_imported: per_doc_versions.len() as u64,
+                manifests_inserted,
+                manifests_skipped,
+                chunks_verified,
+                chunks_written,
+                chunks_reused,
+            });
+        }
+    }
+
+    // Split-backend fallback (`M != C`): pre-flight check before writing chunks & manifests.
     for (doc_id, incoming_versions) in &per_doc_versions {
         let existing_summaries = cas
             .manifest_store()
@@ -558,20 +594,16 @@ where
     }
 
     // Commit chunks in deterministic ascending hash order (verifying any existing stored chunks).
-    let chunk_payloads: Vec<ChunkPayload> = archive_chunks
-        .into_iter()
-        .map(|(hash, bytes)| ChunkPayload { hash, bytes })
-        .collect();
-    let chunks_verified = chunk_payloads.len() as u64;
     let mut chunks_written = 0u64;
     for batch in chunk_payloads.chunks(CHUNK_BATCH_SIZE) {
-        let inserted = cas.chunk_store().put_chunks(&target_scope_id, batch).await?;
+        let inserted = cas
+            .chunk_store()
+            .put_with_encoding(&target_scope_id, batch, cas.chunk_store().compress_writes())
+            .await?;
         chunks_written += inserted as u64;
     }
     let chunks_reused = chunks_verified.saturating_sub(chunks_written);
 
-    // Commit manifests in deterministic (doc_id, version) ascending order.
-    manifests.sort_by(|a, b| a.doc_id.cmp(&b.doc_id).then_with(|| a.version.cmp(&b.version)));
     let mut manifests_inserted = 0u64;
     let mut manifests_skipped = 0u64;
     for m in &manifests {
