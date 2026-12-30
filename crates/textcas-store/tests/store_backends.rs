@@ -653,15 +653,26 @@ where
         .save_version(scope_a, "dup-order-doc", &dup_doc_text, SaveOptions::default())
         .await
         .unwrap();
-    let batches = counter.written_batches();
-    assert_eq!(batches.len(), 1);
-    let written = &batches[0];
-    assert_eq!(written.len(), 3);
-    assert!(
-        written.windows(2).all(|w| w[0] < w[1]),
-        "put_chunks must receive strictly ascending deduplicated hashes: {:?}",
-        written
-    );
+    // The atomic writer issues SQL inside the manifest transaction. A test-only
+    // trigger checks the actual insertion order there (scripts/test-postgres.sh).
+    #[cfg(feature = "postgres")]
+    let atomic = store.atomic_writer().is_some();
+    #[cfg(not(feature = "postgres"))]
+    let atomic = false;
+    if atomic {
+        assert_eq!(counter.put_calls(), 0);
+        assert_eq!(dup_res.chunks_written + dup_res.chunks_reused, 3);
+    } else {
+        let batches = counter.written_batches();
+        assert_eq!(batches.len(), 1);
+        let written = &batches[0];
+        assert_eq!(written.len(), 3);
+        assert!(
+            written.windows(2).all(|w| w[0] < w[1]),
+            "put_chunks must receive strictly ascending deduplicated hashes: {:?}",
+            written
+        );
+    }
     let chunk_entries: Vec<ChunkHash> = dup_res
         .manifest
         .entries
@@ -1219,4 +1230,22 @@ async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
     for h in chunk_handles {
         h.await.unwrap();
     }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "run scripts/test-postgres.sh with an isolated PG17 database"]
+async fn postgres_store_passes_full_contract() {
+    let url = std::env::var("TEXTCAS_TEST_PG").unwrap();
+    let store = textcas_store::PostgresStore::connect(&url).await.unwrap();
+    run_backend_contract(store).await;
+    let reopened = textcas_store::PostgresStore::connect(&url).await.unwrap();
+    let cas = TextCas::new(reopened.clone(), reopened);
+    assert_eq!(
+        cas.get_latest("org/acme:prod", "docs/架构宪章.md")
+            .await
+            .unwrap()
+            .text,
+        sample_v1()
+    );
 }

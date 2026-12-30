@@ -10,6 +10,9 @@ description = "Command-line interface for TextCAS"
 name = "textcas"
 path = "src/main.rs"
 
+[features]
+postgres = ["textcas-store/postgres"]
+
 [dependencies]
 clap.workspace = true
 serde_json.workspace = true

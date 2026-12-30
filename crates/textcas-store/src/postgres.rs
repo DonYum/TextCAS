@@ -1,0 +1,398 @@
+//! PostgreSQL reference store. Install spec/postgres.sql before connecting.
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use deadpool_postgres::{Manager, Pool};
+use textcas_core::{
+    required_chunk_hashes, validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash,
+    ChunkPayload, CoreError, HashAlg, Manifest, VersionSummary, SCHEMA_VERSION,
+};
+use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Transaction};
+
+use crate::time::utc_now_rfc3339;
+use crate::traits::AtomicWriter;
+use crate::{ChunkStore, ManifestDraft, ManifestStore, SaveOptions, SaveResult, StoreError};
+
+#[derive(Clone)]
+pub struct PostgresStore {
+    pool: Pool,
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+impl PostgresStore {
+    /// Plain transport for a local database or trusted tunnel. For TLS use from_pool.
+    pub async fn connect(url: &str) -> Result<Self> {
+        let config = url.parse::<Config>()?;
+        let pool = Pool::builder(Manager::new(config, NoTls))
+            .max_size(16)
+            .build()
+            .map_err(|e| StoreError::Internal(e.to_string()))?;
+        Self::from_pool(pool).await
+    }
+
+    pub async fn from_pool(pool: Pool) -> Result<Self> {
+        let store = Self { pool };
+        let db = store.client().await?;
+        let installed: bool = db
+            .query_one(
+                "SELECT to_regclass('textcas_chunks') IS NOT NULL
+                AND to_regclass('textcas_manifests') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if !installed {
+            return Err(StoreError::Internal(
+                "missing PostgreSQL tables, ask the administrator to apply spec/postgres.sql"
+                    .into(),
+            ));
+        }
+        Ok(store)
+    }
+
+    async fn client(&self) -> Result<deadpool_postgres::Client> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| StoreError::Internal(e.to_string()))
+    }
+}
+
+fn identity(scope: &str, doc: &str) -> Result<()> {
+    validate_identifier("scope_id", scope)?;
+    validate_identifier("doc_id", doc)?;
+    Ok(())
+}
+
+fn bigint(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| CoreError::InvalidVersion(n).into())
+}
+
+async fn lock_document(
+    tx: &Transaction<'_>,
+    scope: &str,
+    doc: &str,
+    expected: Option<u64>,
+) -> Result<i64> {
+    identity(scope, doc)?;
+    tx.query_one(
+        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
+        &[&scope, &doc],
+    )
+    .await?;
+    // Take a fresh READ COMMITTED snapshot after any wait for the previous writer.
+    let latest: i64 = tx
+        .query_one(
+            "SELECT COALESCE(MAX(version), 0) FROM textcas_manifests
+         WHERE scope_id = $1 AND doc_id = $2",
+            &[&scope, &doc],
+        )
+        .await?
+        .try_get(0)?;
+    if let Some(expected) = expected {
+        if expected != latest as u64 {
+            return Err(StoreError::VersionConflict {
+                scope_id: scope.into(),
+                doc_id: doc.into(),
+                expected,
+                actual: latest as u64,
+            });
+        }
+    }
+    latest
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Internal("version overflow".into()))
+}
+
+async fn read_chunks(
+    db: &(impl GenericClient + Sync),
+    scope: &str,
+    hashes: &[ChunkHash],
+) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+    validate_identifier("scope_id", scope)?;
+    let mut result = HashMap::new();
+    if hashes.is_empty() {
+        return Ok(result);
+    }
+    let keys: Vec<_> = hashes.iter().map(ChunkHash::as_str).collect();
+    let rows = db
+        .query(
+            "SELECT hash, size, body FROM textcas_chunks
+                         WHERE scope_id = $1 AND hash = ANY($2)",
+            &[&scope, &keys],
+        )
+        .await?;
+    for row in rows {
+        let hash = ChunkHash::parse(row.try_get::<_, String>(0)?)?;
+        let size: i64 = row.try_get(1)?;
+        let bytes: Vec<u8> = row.try_get(2)?;
+        verify_chunk(HashAlg::Sha256, &hash, size as u64, &bytes)?;
+        result.insert(hash, bytes);
+    }
+    Ok(result)
+}
+
+async fn write_chunks(tx: &Transaction<'_>, scope: &str, chunks: &[ChunkPayload]) -> Result<usize> {
+    validate_identifier("scope_id", scope)?;
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let chunks = crate::normalize_chunks_for_write(chunks)?;
+    let mut keys = Vec::with_capacity(chunks.len());
+    let mut bodies = Vec::with_capacity(chunks.len());
+    for c in &chunks {
+        keys.push(c.hash.as_str());
+        bodies.push(c.bytes.as_slice());
+    }
+    let inserted = tx
+        .execute(
+            "INSERT INTO textcas_chunks (scope_id, hash, size, body)
+         SELECT $1, h, octet_length(b), b FROM unnest($2::text[], $3::bytea[]) AS t(h,b)
+         ORDER BY h COLLATE \"C\" ON CONFLICT (scope_id, hash) DO NOTHING",
+            &[&scope, &keys, &bodies],
+        )
+        .await?;
+    Ok(inserted as usize)
+}
+
+#[async_trait]
+impl ChunkStore for PostgresStore {
+    async fn put_chunks(&self, scope: &str, chunks: &[ChunkPayload]) -> Result<usize> {
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let count = write_chunks(&tx, scope, chunks).await?;
+        // A conflicting insert may have committed after the INSERT snapshot. Read in
+        // a new statement and verify every reused body before publishing a version.
+        if count < chunks.len() {
+            let hashes: Vec<_> = chunks.iter().map(|c| c.hash.clone()).collect();
+            let stored = read_chunks(&*tx, scope, &hashes).await?;
+            for c in chunks {
+                if !stored.contains_key(&c.hash) {
+                    return Err(CoreError::MissingChunk {
+                        hash: c.hash.clone(),
+                    }
+                    .into());
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    async fn get_chunks(
+        &self,
+        scope: &str,
+        hashes: &[ChunkHash],
+    ) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+        let db = self.client().await?;
+        read_chunks(&**db, scope, hashes).await
+    }
+
+    async fn has_chunk(&self, scope: &str, hash: &ChunkHash) -> Result<bool> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        Ok(db
+            .query_opt(
+                "SELECT 1 FROM textcas_chunks WHERE scope_id = $1 AND hash = $2",
+                &[&scope, &hash.as_str()],
+            )
+            .await?
+            .is_some())
+    }
+}
+
+fn decode(row: Row, scope: &str, doc: &str) -> Result<Manifest> {
+    let version: i64 = row.try_get(0)?;
+    let m: Manifest = serde_json::from_str(row.try_get(1)?)?;
+    m.validate_structure()?;
+    m.validate_identity(scope, doc, Some(version as u64))?;
+    Ok(m)
+}
+
+async fn fetch(
+    db: &(impl GenericClient + Sync),
+    scope: &str,
+    doc: &str,
+    version: Option<u64>,
+) -> Result<Option<Manifest>> {
+    identity(scope, doc)?;
+    let version = version.map(bigint).transpose()?;
+    db.query_opt(
+        "SELECT version, manifest::text FROM textcas_manifests
+         WHERE scope_id = $1 AND doc_id = $2 AND ($3::bigint IS NULL OR version = $3)
+         ORDER BY version DESC LIMIT 1",
+        &[&scope, &doc, &version],
+    )
+    .await?
+    .map(|r| decode(r, scope, doc))
+    .transpose()
+}
+
+async fn insert(tx: &Transaction<'_>, draft: ManifestDraft, next: i64) -> Result<Manifest> {
+    let parent = (next > 1).then_some(next - 1);
+    let m = Manifest {
+        schema: SCHEMA_VERSION,
+        scope_id: draft.scope_id,
+        doc_id: draft.doc_id,
+        version: next as u64,
+        parent_version: parent.map(|p| p as u64),
+        restored_from: draft.restored_from,
+        hash_alg: draft.hash_alg,
+        created_at: draft.created_at,
+        author: draft.author,
+        message: draft.message,
+        total_bytes: draft.total_bytes,
+        content_hash: draft.content_hash,
+        entries: draft.entries,
+    };
+    m.validate_structure()?;
+    // The fresh snapshot includes any insert we waited for on conflict.
+    // Verify reused bodies together with all other references before publication.
+    let hashes = required_chunk_hashes(&m)?;
+    let chunks = read_chunks(tx, &m.scope_id, &hashes).await?;
+    verify_manifest_integrity(&m, &chunks)?;
+    let restored = m.restored_from.map(bigint).transpose()?;
+    tx.execute(
+        "INSERT INTO textcas_manifests
+         (scope_id, doc_id, version, parent_version, restored_from, manifest)
+         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)",
+        &[
+            &m.scope_id,
+            &m.doc_id,
+            &next,
+            &parent,
+            &restored,
+            &serde_json::to_string(&m)?,
+        ],
+    )
+    .await?;
+    Ok(m)
+}
+
+#[async_trait]
+impl AtomicWriter for PostgresStore {
+    async fn save(&self, draft: ManifestDraft, chunks: &[ChunkPayload]) -> Result<SaveResult> {
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let next =
+            lock_document(&tx, &draft.scope_id, &draft.doc_id, draft.expected_version).await?;
+        if draft.skip_if_unchanged && next > 1 {
+            if let Some(m) = fetch(&*tx, &draft.scope_id, &draft.doc_id, None).await? {
+                if m.hash_alg == draft.hash_alg
+                    && m.total_bytes == draft.total_bytes
+                    && m.content_hash == draft.content_hash
+                {
+                    let keys = required_chunk_hashes(&m)?;
+                    let stored = read_chunks(&*tx, &m.scope_id, &keys).await?;
+                    verify_manifest_integrity(&m, &stored)?;
+                    tx.commit().await?;
+                    return Ok(SaveResult {
+                        manifest: m,
+                        chunks_written: 0,
+                        chunks_reused: 0,
+                        unchanged: true,
+                    });
+                }
+            }
+        }
+        let chunks_written = write_chunks(&tx, &draft.scope_id, chunks).await?;
+        let manifest = insert(&tx, draft, next).await?;
+        tx.commit().await?;
+        Ok(SaveResult {
+            manifest,
+            chunks_written,
+            chunks_reused: chunks.len() - chunks_written,
+            unchanged: false,
+        })
+    }
+
+    async fn restore(
+        &self,
+        scope: &str,
+        doc: &str,
+        target: u64,
+        opts: SaveOptions,
+    ) -> Result<Manifest> {
+        let mut db = self.client().await?;
+        let tx = db
+            .build_transaction()
+            .isolation_level(IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        let next = lock_document(&tx, scope, doc, opts.expected_version).await?;
+        let m = fetch(&*tx, scope, doc, Some(target))
+            .await?
+            .ok_or_else(|| StoreError::VersionNotFound {
+                scope_id: scope.into(),
+                doc_id: doc.into(),
+                version: target,
+            })?;
+        let draft = ManifestDraft {
+            scope_id: m.scope_id,
+            doc_id: m.doc_id,
+            restored_from: Some(target),
+            expected_version: opts.expected_version,
+            skip_if_unchanged: false,
+            created_at: opts.created_at.unwrap_or_else(utc_now_rfc3339),
+            author: opts.author,
+            message: opts
+                .message
+                .or_else(|| Some(format!("restore version {}", target))),
+            hash_alg: m.hash_alg,
+            total_bytes: m.total_bytes,
+            content_hash: m.content_hash,
+            entries: m.entries,
+        };
+        let result = insert(&tx, draft, next).await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl ManifestStore for PostgresStore {
+    fn atomic_writer(&self) -> Option<&dyn AtomicWriter> {
+        Some(self)
+    }
+
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<crate::AppendResult> {
+        let r = self.save(draft, &[]).await?;
+        Ok(crate::AppendResult {
+            manifest: r.manifest,
+            unchanged: r.unchanged,
+        })
+    }
+
+    async fn get_manifest(&self, scope: &str, doc: &str, version: u64) -> Result<Option<Manifest>> {
+        let db = self.client().await?;
+        fetch(&**db, scope, doc, Some(version)).await
+    }
+
+    async fn get_latest_manifest(&self, scope: &str, doc: &str) -> Result<Option<Manifest>> {
+        let db = self.client().await?;
+        fetch(&**db, scope, doc, None).await
+    }
+
+    async fn list_manifests(&self, scope: &str, doc: &str) -> Result<Vec<VersionSummary>> {
+        identity(scope, doc)?;
+        let db = self.client().await?;
+        db.query(
+            "SELECT version, manifest::text FROM textcas_manifests
+                  WHERE scope_id = $1 AND doc_id = $2 ORDER BY version",
+            &[&scope, &doc],
+        )
+        .await?
+        .into_iter()
+        .map(|r| Ok(decode(r, scope, doc)?.summary()))
+        .collect()
+    }
+}

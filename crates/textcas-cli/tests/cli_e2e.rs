@@ -625,3 +625,63 @@ fn cli_rejects_corrupt_chunk_reuse_and_mismatched_manifest_on_sqlite_and_fs() {
         ]).status.success());
     }
 }
+
+#[test]
+fn interop_vectors_round_trip_under_default_reader_settings() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("vectors.db");
+    let cases: Vec<Value> =
+        serde_json::from_str(include_str!("../../../spec/vectors/v1-interop.json")).unwrap();
+    for v in cases {
+        let m = &v["manifest"];
+        let id = m["doc_id"].as_str().unwrap();
+        let text = v["expected_text"].as_str().unwrap();
+        let invoke = |args: &[&str]| {
+            let out = Command::new(bin())
+                .arg("--store")
+                .arg(&db)
+                .args(["--scope", m["scope_id"].as_str().unwrap()])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                id,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let output = invoke(&[
+            "--json",
+            "--strategy",
+            v["strategy"].as_str().unwrap(),
+            "--inline-threshold",
+            &v["inline_threshold"].to_string(),
+            "save",
+            id,
+            "--text",
+            text,
+        ]);
+        let saved: Value = serde_json::from_slice(&output).unwrap();
+        for field in [
+            "entries",
+            "total_bytes",
+            "content_hash",
+            "scope_id",
+            "doc_id",
+            "version",
+        ] {
+            assert_eq!(saved["manifest"][field], m[field], "{id}: {field}");
+        }
+        assert_eq!(invoke(&["get", id]), text.as_bytes());
+        invoke(&["verify", id]);
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+#[ignore = "run scripts/test-postgres.sh with an isolated PG17 database"]
+fn postgres_cli_workflow() {
+    exercise_cli_workflow("postgres", &std::env::var("TEXTCAS_TEST_PG").unwrap());
+}

@@ -93,6 +93,26 @@ where
 
         let chunked = chunk_text(text, &self.chunk_config);
 
+        let draft = ManifestDraft {
+            hash_alg: self.chunk_config.hash_alg,
+            scope_id: scope_id.to_string(),
+            doc_id: doc_id.to_string(),
+            restored_from: None,
+            created_at,
+            author: opts.author,
+            message: opts.message,
+            total_bytes: chunked.total_bytes,
+            content_hash: chunked.content_hash,
+            entries: chunked.entries,
+            expected_version: opts.expected_version,
+            skip_if_unchanged: opts.skip_if_unchanged,
+        };
+
+        #[cfg(feature = "postgres")]
+        if let Some(writer) = self.manifests.atomic_writer() {
+            return writer.save(draft, &chunked.chunks).await;
+        }
+
         // Pre-check `expected_version` / `skip_if_unchanged` before writing chunks so obvious
         // conflicts do not leave orphan chunks and unchanged saves avoid unnecessary chunk I/O.
         // Both invariants are still enforced atomically inside `ManifestStore::append_manifest`.
@@ -114,8 +134,8 @@ where
                     existing.validate_structure()?;
                     existing.validate_identity(scope_id, doc_id, None)?;
                     if existing.hash_alg == self.chunk_config.hash_alg
-                        && existing.total_bytes == chunked.total_bytes
-                        && existing.content_hash == chunked.content_hash
+                        && existing.total_bytes == draft.total_bytes
+                        && existing.content_hash == draft.content_hash
                     {
                         return Ok(SaveResult {
                             manifest: existing,
@@ -136,21 +156,6 @@ where
             self.chunks.put_chunks(scope_id, &normalized_chunks).await?
         };
         let chunks_reused = unique_chunk_count.saturating_sub(chunks_written);
-
-        let draft = ManifestDraft {
-            hash_alg: self.chunk_config.hash_alg,
-            scope_id: scope_id.to_string(),
-            doc_id: doc_id.to_string(),
-            restored_from: None,
-            created_at,
-            author: opts.author,
-            message: opts.message,
-            total_bytes: chunked.total_bytes,
-            content_hash: chunked.content_hash,
-            entries: chunked.entries,
-            expected_version: opts.expected_version,
-            skip_if_unchanged: opts.skip_if_unchanged,
-        };
 
         let appended = self.manifests.append_manifest(draft).await?;
 
@@ -281,6 +286,11 @@ where
         target_version: u64,
         opts: SaveOptions,
     ) -> Result<Manifest, StoreError> {
+        #[cfg(feature = "postgres")]
+        if let Some(writer) = self.manifests.atomic_writer() {
+            return writer.restore(scope_id, doc_id, target_version, opts).await;
+        }
+
         let created_at = opts.created_at.unwrap_or_else(utc_now_rfc3339);
         validate_rfc3339_timestamp(&created_at)?;
 

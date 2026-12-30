@@ -38,6 +38,10 @@ pub enum StoreError {
     #[error("sqlite error: {0}")]
     Sqlite(String),
 
+    #[cfg(feature = "postgres")]
+    #[error("postgres error: {0}")]
+    Postgres(#[from] tokio_postgres::Error),
+
     #[error("internal store error: {0}")]
     Internal(String),
 }

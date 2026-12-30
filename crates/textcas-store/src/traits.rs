@@ -105,9 +105,34 @@ pub trait ChunkStore: Send + Sync {
     async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError>;
 }
 
+/// Backends that own both tables can commit a whole operation on one connection.
+/// The supplied ChunkStore remains the read path and must address the same data.
+#[cfg(feature = "postgres")]
+#[async_trait]
+pub trait AtomicWriter: Send + Sync {
+    async fn save(
+        &self,
+        draft: ManifestDraft,
+        chunks: &[ChunkPayload],
+    ) -> Result<crate::SaveResult, StoreError>;
+
+    async fn restore(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        target: u64,
+        options: crate::SaveOptions,
+    ) -> Result<Manifest, StoreError>;
+}
+
 /// Storage abstraction for append-only version manifests.
 #[async_trait]
 pub trait ManifestStore: Send + Sync {
+    #[cfg(feature = "postgres")]
+    fn atomic_writer(&self) -> Option<&dyn AtomicWriter> {
+        None
+    }
+
     /// Atomically validate `expected_version` (if set), optionally skip unchanged content
     /// (`skip_if_unchanged`), and append a new linear version (`latest + 1`) for
     /// `(scope_id, doc_id)`.
