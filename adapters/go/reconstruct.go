@@ -7,18 +7,15 @@ import (
 	"unicode/utf8"
 )
 
-// RequiredChunkHashes returns the deduplicated, lexicographically sorted list of chunk hashes
-// required to reconstruct m.
+// RequiredChunkHashes returns the deduplicated, lexicographically sorted list of chunk and
+// tree node hashes directly referenced by m.
 func RequiredChunkHashes(m *Manifest) ([]string, error) {
 	if err := m.ValidateStructure(); err != nil {
 		return nil, err
 	}
-	if err := m.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
-	}
 	seen := make(map[string]struct{})
 	for _, entry := range m.Entries {
-		if entry.Type == EntryTypeChunk {
+		if entry.Type == EntryTypeChunk || entry.Type == EntryTypeTree {
 			seen[entry.Hash] = struct{}{}
 		}
 	}
@@ -81,71 +78,98 @@ func NormalizeChunksForWrite(alg HashAlg, chunks []ChunkPayload) ([]ChunkPayload
 	return out, nil
 }
 
-// ReconstructText reconstructs the complete UTF-8 text from m and its resolved chunks, verifying
-// every chunk size, hash, UTF-8 validity, total_bytes, and overall content_hash.
-func ReconstructText(m *Manifest, chunks map[string][]byte) (string, error) {
-	if err := m.ValidateStructure(); err != nil {
-		return "", err
-	}
-	if err := m.EnsureV01EntriesSupported(); err != nil {
-		return "", err
-	}
+type reconstructCounts struct {
+	inline int
+	leaves int
+	unique map[string]struct{}
+}
 
-	var b strings.Builder
-	b.Grow(int(m.TotalBytes))
-	for _, entry := range m.Entries {
+func appendEntries(
+	alg HashAlg,
+	entries []ManifestEntry,
+	chunks map[string][]byte,
+	b *strings.Builder,
+	counts *reconstructCounts,
+) error {
+	for _, entry := range entries {
 		switch entry.Type {
 		case EntryTypeInline:
+			counts.inline++
 			b.WriteString(entry.Text)
 		case EntryTypeChunk:
 			raw, ok := chunks[entry.Hash]
 			if !ok {
-				return "", fmt.Errorf("%w: %s", ErrMissingChunk, entry.Hash)
+				return fmt.Errorf("%w: %s", ErrMissingChunk, entry.Hash)
 			}
-			verified, err := VerifyChunk(m.HashAlg, entry.Hash, entry.Size, raw)
+			counts.unique[entry.Hash] = struct{}{}
+			counts.leaves++
+			verified, err := VerifyChunk(alg, entry.Hash, entry.Size, raw)
 			if err != nil {
-				return "", err
+				return err
 			}
 			b.WriteString(verified)
 		case EntryTypeTree:
-			return "", fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
+			raw, ok := chunks[entry.Hash]
+			if !ok {
+				return fmt.Errorf("%w: %s", ErrMissingChunk, entry.Hash)
+			}
+			counts.unique[entry.Hash] = struct{}{}
+			children, err := TreeChildren(alg, entry, raw)
+			if err != nil {
+				return err
+			}
+			if err := appendEntries(alg, children, chunks, b, counts); err != nil {
+				return err
+			}
 		default:
-			return "", fmt.Errorf("%w: %q", ErrUnsupportedEntryType, entry.Type)
+			return fmt.Errorf("%w: %q", ErrUnsupportedEntryType, entry.Type)
 		}
+	}
+	return nil
+}
+
+func reconstructWithCounts(m *Manifest, chunks map[string][]byte) (string, reconstructCounts, error) {
+	if err := m.ValidateStructure(); err != nil {
+		return "", reconstructCounts{}, err
+	}
+	var b strings.Builder
+	if m.TotalBytes <= 64*1024*1024 {
+		b.Grow(int(m.TotalBytes))
+	}
+	counts := reconstructCounts{
+		unique: make(map[string]struct{}),
+	}
+	if err := appendEntries(m.HashAlg, m.Entries, chunks, &b, &counts); err != nil {
+		return "", reconstructCounts{}, err
 	}
 
 	text := b.String()
 	if uint64(len(text)) != m.TotalBytes {
-		return "", fmt.Errorf("%w: expected %d, got %d", ErrTotalBytesMismatch, m.TotalBytes, len(text))
+		return "", reconstructCounts{}, fmt.Errorf("%w: expected %d, got %d", ErrTotalBytesMismatch, m.TotalBytes, len(text))
 	}
 	actualContentHash, err := HashBytes(m.HashAlg, []byte(text))
 	if err != nil {
-		return "", err
+		return "", reconstructCounts{}, err
 	}
 	if actualContentHash != m.ContentHash {
-		return "", fmt.Errorf("%w: expected %s, got %s", ErrContentHashMismatch, m.ContentHash, actualContentHash)
+		return "", reconstructCounts{}, fmt.Errorf("%w: expected %s, got %s", ErrContentHashMismatch, m.ContentHash, actualContentHash)
 	}
-	return text, nil
+	return text, counts, nil
 }
 
-// VerifyManifestIntegrity verifies structural and cryptographic integrity of m and all its chunks.
+// ReconstructText reconstructs the complete UTF-8 text from m and its resolved chunks/tree nodes,
+// verifying every chunk and tree node hash, byte length, UTF-8 validity, total_bytes, and content_hash.
+func ReconstructText(m *Manifest, chunks map[string][]byte) (string, error) {
+	text, _, err := reconstructWithCounts(m, chunks)
+	return text, err
+}
+
+// VerifyManifestIntegrity verifies structural and cryptographic integrity of m and all its chunks
+// and recursive tree nodes.
 func VerifyManifestIntegrity(m *Manifest, chunks map[string][]byte) (*VerifyReport, error) {
-	if _, err := ReconstructText(m, chunks); err != nil {
+	_, counts, err := reconstructWithCounts(m, chunks)
+	if err != nil {
 		return nil, err
-	}
-	inlineEntries := 0
-	chunkEntries := 0
-	unique := make(map[string]struct{})
-	for _, entry := range m.Entries {
-		switch entry.Type {
-		case EntryTypeInline:
-			inlineEntries++
-		case EntryTypeChunk:
-			chunkEntries++
-			unique[entry.Hash] = struct{}{}
-		case EntryTypeTree:
-			return nil, fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
-		}
 	}
 	return &VerifyReport{
 		ScopeID:              m.ScopeID,
@@ -153,8 +177,8 @@ func VerifyManifestIntegrity(m *Manifest, chunks map[string][]byte) (*VerifyRepo
 		Version:              m.Version,
 		TotalBytes:           m.TotalBytes,
 		ContentHash:          m.ContentHash,
-		InlineEntries:        inlineEntries,
-		ChunkEntries:         chunkEntries,
-		UniqueChunksVerified: len(unique),
+		InlineEntries:        counts.inline,
+		ChunkEntries:         counts.leaves,
+		UniqueChunksVerified: len(counts.unique),
 	}, nil
 }

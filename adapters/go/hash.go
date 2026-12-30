@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // ValidateHash verifies that h is a lowercase 64-character hexadecimal SHA-256 digest.
@@ -54,6 +55,9 @@ func ValidateIdentifier(kind, value string) error {
 	}
 	if strings.IndexByte(value, 0) >= 0 {
 		return fmt.Errorf("%w: %s must not contain NUL byte", ErrInvalidIdentifier, kind)
+	}
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: %s must be valid UTF-8", ErrInvalidIdentifier, kind)
 	}
 	return nil
 }

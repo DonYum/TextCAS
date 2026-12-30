@@ -167,14 +167,19 @@ func TestGoldenReservedTreeAndInvalidVectors(t *testing.T) {
 	file := loadGoldenVectors(t)
 	t.Run(file.ReservedTreeVector.Name, func(t *testing.T) {
 		m := &file.ReservedTreeVector.Manifest
-		if _, err := ReconstructText(m, nil); !errors.Is(err, ErrUnsupportedEntryType) {
-			t.Fatalf("expected ErrUnsupportedEntryType, got %v", err)
+		if err := m.ValidateStructure(); err != nil {
+			t.Fatalf("expected valid structure for tree manifest, got %v", err)
 		}
-		if _, err := PlanDiff(m, m); !errors.Is(err, ErrUnsupportedEntryType) {
-			t.Fatalf("expected ErrUnsupportedEntryType on PlanDiff, got %v", err)
+		req, err := RequiredChunkHashes(m)
+		if err != nil || len(req) != 1 {
+			t.Fatalf("expected 1 required hash, got %v err=%v", req, err)
 		}
-		if _, err := RequiredChunkHashes(m); !errors.Is(err, ErrUnsupportedEntryType) {
-			t.Fatalf("expected ErrUnsupportedEntryType on RequiredChunkHashes, got %v", err)
+		if _, err := ReconstructText(m, nil); !errors.Is(err, ErrMissingChunk) {
+			t.Fatalf("expected ErrMissingChunk when tree payload missing, got %v", err)
+		}
+		plan, err := PlanDiff(m, m)
+		if err != nil || len(plan.RequiredHashes) != 0 {
+			t.Fatalf("expected identical tree PlanDiff with 0 required hashes, got %+v err=%v", plan, err)
 		}
 	})
 
@@ -301,5 +306,230 @@ func TestIntegrityRejectionOnCorruption(t *testing.T) {
 	}
 	if _, err := VerifyChunk(HashAlgSHA256, strings.Repeat("0", 64), 3, []byte("abc")); !errors.Is(err, ErrHashMismatch) {
 		t.Fatalf("expected ErrHashMismatch, got %v", err)
+	}
+}
+
+type treeVectorFile struct {
+	Text  string            `json:"text"`
+	Blobs map[string]string `json:"blobs"`
+	Cases []struct {
+		Name      string            `json:"name"`
+		Manifest  Manifest          `json:"manifest"`
+		Error     *string           `json:"error"`
+		Overrides map[string]string `json:"overrides"`
+	} `json:"cases"`
+}
+
+func TestTreeVectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "v1-trees.json"))
+	if err != nil {
+		t.Fatalf("read v1-trees.json: %v", err)
+	}
+	var fixture treeVectorFile
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal v1-trees.json: %v", err)
+	}
+	if len(fixture.Cases) != 10 {
+		t.Fatalf("expected 10 tree vector cases, got %d", len(fixture.Cases))
+	}
+
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			blobs := make(map[string][]byte, len(fixture.Blobs)+len(tc.Overrides))
+			for k, v := range fixture.Blobs {
+				blobs[k] = []byte(v)
+			}
+			for k, v := range tc.Overrides {
+				blobs[k] = []byte(v)
+			}
+
+			gotText, recErr := ReconstructText(&tc.Manifest, blobs)
+			report, verErr := VerifyManifestIntegrity(&tc.Manifest, blobs)
+
+			if tc.Error == nil {
+				if recErr != nil {
+					t.Fatalf("ReconstructText failed: %v", recErr)
+				}
+				if gotText != fixture.Text {
+					t.Fatalf("reconstructed text mismatch: got %q want %q", gotText, fixture.Text)
+				}
+				if verErr != nil {
+					t.Fatalf("VerifyManifestIntegrity failed: %v", verErr)
+				}
+				if report.UniqueChunksVerified != 4 || report.ChunkEntries != 4 {
+					t.Fatalf("unexpected verify report: %+v", report)
+				}
+
+				// Progressive MissingChunks resolution from outside in.
+				fetched := make(map[string][]byte)
+				rounds := 0
+				for {
+					missing, err := MissingChunks(&tc.Manifest, fetched)
+					if err != nil {
+						t.Fatalf("MissingChunks round %d: %v", rounds, err)
+					}
+					if len(missing) == 0 {
+						break
+					}
+					rounds++
+					for _, h := range missing {
+						fetched[h] = blobs[h]
+					}
+				}
+				if rounds != 3 {
+					t.Fatalf("expected 3 progressive fetch rounds (depth2 -> depth1 -> leaves), got %d", rounds)
+				}
+				progressiveText, err := ReconstructText(&tc.Manifest, fetched)
+				if err != nil || progressiveText != fixture.Text {
+					t.Fatalf("progressive reconstruct mismatch: text=%q err=%v", progressiveText, err)
+				}
+				return
+			}
+
+			if recErr == nil || verErr == nil {
+				t.Fatalf("expected error kind %q, got recErr=%v verErr=%v", *tc.Error, recErr, verErr)
+			}
+			var wantErr error
+			switch *tc.Error {
+			case "hash":
+				wantErr = ErrHashMismatch
+			case "size":
+				wantErr = ErrSizeMismatch
+			case "tree":
+				wantErr = ErrInvalidTree
+			default:
+				t.Fatalf("unknown expected error kind %q", *tc.Error)
+			}
+			if !errors.Is(recErr, wantErr) {
+				t.Fatalf("ReconstructText error = %v, want %v (%s)", recErr, wantErr, *tc.Error)
+			}
+			if !errors.Is(verErr, wantErr) {
+				t.Fatalf("VerifyManifestIntegrity error = %v, want %v (%s)", verErr, wantErr, *tc.Error)
+			}
+		})
+	}
+}
+
+func TestTreeDiffProgressiveAndSharedSubtrees(t *testing.T) {
+	// Build a depth-12 tree identical to crates/textcas-core/tests/trees.rs:
+	// shared_tree_at_depth_limit_expands_only_changed_copy.
+	blobs := make(map[string][]byte)
+	leafData := []byte("a\n")
+	leafHash := SHA256Hex(leafData)
+	blobs[leafHash] = leafData
+
+	entry := ManifestEntry{Type: EntryTypeChunk, Hash: leafHash, Size: 2}
+	for d := uint32(1); d <= MaxTreeDepth; d++ {
+		depth := d
+		nodeBytes, err := marshalCanonicalTreeNode(treeNode{
+			Depth:   depth,
+			Entries: []ManifestEntry{entry},
+		})
+		if err != nil {
+			t.Fatalf("marshal tree node depth %d: %v", d, err)
+		}
+		h := SHA256Hex(nodeBytes)
+		blobs[h] = nodeBytes
+		entry = ManifestEntry{Type: EntryTypeTree, Hash: h, Size: 2, Depth: &depth}
+	}
+
+	makeManifest := func(ver uint64, entries []ManifestEntry, text string) *Manifest {
+		var pv *uint64
+		if ver > 1 {
+			p := ver - 1
+			pv = &p
+		}
+		return &Manifest{
+			Schema:        SchemaVersion,
+			HashAlg:       HashAlgSHA256,
+			ScopeID:       "s",
+			DocID:         "d",
+			Version:       ver,
+			ParentVersion: pv,
+			CreatedAt:     "2026-12-30T00:00:00Z",
+			TotalBytes:    uint64(len(text)),
+			ContentHash:   SHA256Hex([]byte(text)),
+			Entries:       entries,
+		}
+	}
+
+	oldM := makeManifest(1, []ManifestEntry{entry, {Type: EntryTypeInline, Text: "b\n"}}, "a\nb\n")
+	newM := makeManifest(2, []ManifestEntry{entry, entry}, "a\na\n")
+
+	gotNew, err := ReconstructText(newM, blobs)
+	if err != nil || gotNew != "a\na\n" {
+		t.Fatalf("reconstruct depth-12 tree failed: got=%q err=%v", gotNew, err)
+	}
+
+	// Diff in both directions: only the changed copy is expanded level by level, and the
+	// unchanged first copy stays skipped.
+	for _, pair := range [][2]*Manifest{{oldM, newM}, {newM, oldM}} {
+		plan, err := PlanDiff(pair[0], pair[1])
+		if err != nil {
+			t.Fatalf("PlanDiff: %v", err)
+		}
+		fetched := make(map[string][]byte)
+		for step := uint32(0); step <= MaxTreeDepth; step++ {
+			need, err := plan.MissingHashes(HashAlgSHA256, fetched)
+			if err != nil {
+				t.Fatalf("MissingHashes step %d: %v", step, err)
+			}
+			if len(need) != 1 {
+				t.Fatalf("expected 1 missing hash at step %d, got %d (%v)", step, len(need), need)
+			}
+			fetched[need[0]] = blobs[need[0]]
+		}
+		need, err := plan.MissingHashes(HashAlgSHA256, fetched)
+		if err != nil || len(need) != 0 {
+			t.Fatalf("expected 0 remaining missing hashes, got %v err=%v", need, err)
+		}
+		res, err := ExecuteDiff(pair[0], pair[1], plan, fetched)
+		if err != nil {
+			t.Fatalf("ExecuteDiff: %v", err)
+		}
+		if len(res.Hunks) != 1 || res.Hunks[0].OldByteRange != (ByteRange{Start: 2, End: 4}) {
+			t.Fatalf("unexpected tree diff hunks: %+v", res.Hunks)
+		}
+		if res.Hunks[0].OldEntryRange != (Range{Start: 1, End: 2}) {
+			t.Fatalf("expected projected root entry range 1..2, got %+v", res.Hunks[0].OldEntryRange)
+		}
+		if res.Stats.SkippedChunks != 1 {
+			t.Fatalf("expected 1 skipped unchanged tree, got %d", res.Stats.SkippedChunks)
+		}
+	}
+
+	// Draft diff against a tree manifest: unchanged subtree is never loaded, changed subtree expands cleanly.
+	draftText := "a\nc\n"
+	draftPlan, err := PlanDiffAgainstText(newM, draftText, DefaultChunkConfig())
+	if err != nil {
+		t.Fatalf("PlanDiffAgainstText: %v", err)
+	}
+	draftFetched := make(map[string][]byte)
+	for {
+		need, err := draftPlan.MissingHashes(HashAlgSHA256, draftFetched)
+		if err != nil {
+			t.Fatalf("draft MissingHashes: %v", err)
+		}
+		if len(need) == 0 {
+			break
+		}
+		for _, h := range need {
+			draftFetched[h] = blobs[h]
+		}
+	}
+	ctxZero := 0
+	draftRes, err := ExecuteDiffAgainstText(newM, draftText, draftPlan, draftFetched, DiffOptions{ContextLines: &ctxZero})
+	if err != nil {
+		t.Fatalf("ExecuteDiffAgainstText: %v", err)
+	}
+	if len(draftRes.Hunks) != 1 || draftRes.Hunks[0].OldByteRange != (ByteRange{Start: 2, End: 4}) {
+		t.Fatalf("unexpected draft tree diff hunks: %+v", draftRes.Hunks)
+	}
+	if draftRes.Hunks[0].OldStartLine == nil || *draftRes.Hunks[0].OldStartLine != 2 {
+		t.Fatalf("expected OldStartLine=2, got %+v", draftRes.Hunks[0].OldStartLine)
+	}
+	unified := FormatUnifiedDiff(draftRes)
+	if !strings.Contains(unified, "-a\n") || !strings.Contains(unified, "+c\n") {
+		t.Fatalf("unexpected unified draft tree diff:\n%s", unified)
 	}
 }

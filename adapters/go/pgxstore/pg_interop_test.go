@@ -363,6 +363,238 @@ func TestOptimisticLockingSkipUnchangedRestoreAndDiff(t *testing.T) {
 	}
 }
 
+func TestInvalidUTF8RejectedWithNoWrites(t *testing.T) {
+	dsn := requirePG(t)
+	ctx := context.Background()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+	pgxSt := pgxstore.New(pool)
+
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer sqlDB.Close()
+	sqlSt := sqlstore.New(sqlDB)
+
+	cases := []struct {
+		name string
+		text string
+		cfg  *textcas.ChunkConfig
+	}{
+		{
+			name: "inline_0xff",
+			text: string([]byte{0xff}),
+			cfg:  nil,
+		},
+		{
+			name: "chunk_threshold_0",
+			text: string([]byte{0xff}),
+			cfg:  &textcas.ChunkConfig{InlineThreshold: 0},
+		},
+		{
+			name: "chunk_over_256_bytes",
+			text: strings.Repeat("a", 300) + string([]byte{0xff}),
+			cfg:  nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := uniqueScope("go-bad-utf8-" + tc.name)
+			docID := "doc"
+
+			// Test inside caller-owned pgx.Tx
+			tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+			if err != nil {
+				t.Fatalf("pgx BeginTx: %v", err)
+			}
+			_, err = pgxstore.WrapTx(tx).SaveVersion(ctx, scope, docID, tc.text, pgstore.SaveOptions{
+				ChunkConfig: tc.cfg,
+			})
+			if !errors.Is(err, textcas.ErrInvalidUTF8) {
+				_ = tx.Rollback(ctx)
+				t.Fatalf("pgx.Tx expected ErrInvalidUTF8, got %v", err)
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatalf("pgx Commit after rejected write: %v", err)
+			}
+
+			// Test inside caller-owned *sql.Tx
+			sqlTx, err := sqlDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+			if err != nil {
+				t.Fatalf("sql BeginTx: %v", err)
+			}
+			_, err = sqlstore.WrapTx(sqlTx).SaveVersion(ctx, scope, docID, tc.text, pgstore.SaveOptions{
+				ChunkConfig: tc.cfg,
+			})
+			if !errors.Is(err, textcas.ErrInvalidUTF8) {
+				_ = sqlTx.Rollback()
+				t.Fatalf("*sql.Tx expected ErrInvalidUTF8, got %v", err)
+			}
+			if err := sqlTx.Commit(); err != nil {
+				t.Fatalf("sql Commit after rejected write: %v", err)
+			}
+
+			// Assert zero manifests and zero chunks were written.
+			if m, err := pgxSt.GetLatestManifest(ctx, scope, docID); err != nil || m != nil {
+				t.Fatalf("expected nil manifest after invalid UTF-8 rejection, got m=%+v err=%v", m, err)
+			}
+			stats, err := sqlSt.ChunkStats(ctx, scope)
+			if err != nil {
+				t.Fatalf("ChunkStats: %v", err)
+			}
+			if stats.UniqueChunks != 0 {
+				t.Fatalf("expected 0 chunks written after invalid UTF-8 rejection, got %d", stats.UniqueChunks)
+			}
+		})
+	}
+}
+
+func TestSkipIfUnchangedWithDefaultHashAlg(t *testing.T) {
+	dsn := requirePG(t)
+	ctx := context.Background()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+	store := pgxstore.New(pool)
+
+	scope := uniqueScope("go-skip-default-alg")
+	docID := "doc"
+	text := "# Heading\n\n" + strings.Repeat("重复保存测试段落内容。", 10) + "\n"
+	// Deliberately omit HashAlg (zero value "") to verify default sha256 normalization.
+	cfg := textcas.ChunkConfig{InlineThreshold: 100}
+
+	r1, err := store.SaveVersion(ctx, scope, docID, text, pgstore.SaveOptions{
+		SkipIfUnchanged: true,
+		ChunkConfig:     &cfg,
+	})
+	if err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	if r1.Manifest.Version != 1 || r1.Unchanged {
+		t.Fatalf("expected fresh v1, got %+v", r1)
+	}
+
+	r2, err := store.SaveVersion(ctx, scope, docID, text, pgstore.SaveOptions{
+		SkipIfUnchanged: true,
+		ChunkConfig:     &cfg,
+	})
+	if err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+	if !r2.Unchanged || r2.Manifest.Version != 1 || r2.ChunksWritten != 0 {
+		t.Fatalf("expected unchanged v1 with 0 chunks written when HashAlg omitted, got %+v", r2)
+	}
+
+	versions, err := store.ListVersions(ctx, scope, docID)
+	if err != nil || len(versions) != 1 {
+		t.Fatalf("expected exactly 1 version, got len=%d err=%v", len(versions), err)
+	}
+}
+
+func TestTreeManifestReadVerifyDiffInPostgres(t *testing.T) {
+	dsn := requirePG(t)
+	ctx := context.Background()
+
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "spec", "vectors", "v1-trees.json"))
+	if err != nil {
+		t.Fatalf("read v1-trees.json: %v", err)
+	}
+	var fixture struct {
+		Text  string            `json:"text"`
+		Blobs map[string]string `json:"blobs"`
+		Cases []struct {
+			Name     string           `json:"name"`
+			Manifest textcas.Manifest `json:"manifest"`
+			Error    *string          `json:"error"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal v1-trees.json: %v", err)
+	}
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+	store := pgxstore.New(pool)
+
+	scope := uniqueScope("go-pg-tree")
+	docID := "nested-shared"
+	var chunks []textcas.ChunkPayload
+	for h, body := range fixture.Blobs {
+		chunks = append(chunks, textcas.ChunkPayload{Hash: h, Bytes: []byte(body)})
+	}
+	if _, err := store.PutChunks(ctx, scope, chunks); err != nil {
+		t.Fatalf("PutChunks tree blobs: %v", err)
+	}
+
+	// Insert the valid nested_shared tree manifest directly as v1.
+	m := fixture.Cases[0].Manifest
+	m.ScopeID = scope
+	m.DocID = docID
+	mJSON, err := json.Marshal(&m)
+	if err != nil {
+		t.Fatalf("marshal tree manifest: %v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO textcas_manifests (scope_id, doc_id, version, parent_version, restored_from, manifest)
+		 VALUES ($1, $2, 1, NULL, NULL, $3::text::jsonb)`,
+		scope, docID, string(mJSON),
+	); err != nil {
+		t.Fatalf("insert tree manifest: %v", err)
+	}
+
+	gotText, _, err := store.GetVersion(ctx, scope, docID, 1)
+	if err != nil {
+		t.Fatalf("GetVersion on tree manifest: %v", err)
+	}
+	if gotText != fixture.Text {
+		t.Fatalf("tree GetVersion text mismatch: got %q want %q", gotText, fixture.Text)
+	}
+	report, err := store.VerifyVersion(ctx, scope, docID, 1)
+	if err != nil {
+		t.Fatalf("VerifyVersion on tree manifest: %v", err)
+	}
+	if report.UniqueChunksVerified != 4 || report.ChunkEntries != 4 {
+		t.Fatalf("unexpected tree verify report: %+v", report)
+	}
+
+	// Save v2 with plain text and run two-stage DiffVersions (tree v1 -> flat v2) & DiffAgainstText.
+	v1 := uint64(1)
+	v2Text := "甲🙂b\r\n甲🙂a\r\n"
+	if _, err := store.SaveVersion(ctx, scope, docID, v2Text, pgstore.SaveOptions{
+		ExpectedVersion: &v1,
+	}); err != nil {
+		t.Fatalf("save v2 over tree v1: %v", err)
+	}
+	diffRes, err := store.DiffVersions(ctx, scope, docID, 1, 2, textcas.DiffOptions{})
+	if err != nil {
+		t.Fatalf("DiffVersions tree -> flat: %v", err)
+	}
+	unified := textcas.FormatUnifiedDiff(diffRes)
+	if !strings.Contains(unified, "-甲🙂a\r\n") || !strings.Contains(unified, "+甲🙂b\r\n") {
+		t.Fatalf("unexpected tree->flat diff:\n%s", unified)
+	}
+
+	draftRes, err := store.DiffAgainstText(ctx, scope, docID, 1, v2Text, textcas.DefaultChunkConfig(), textcas.DiffOptions{})
+	if err != nil {
+		t.Fatalf("DiffAgainstText on tree v1: %v", err)
+	}
+	if draftRes.Stats.AddedLines != 1 || draftRes.Stats.DeletedLines != 1 {
+		t.Fatalf("unexpected draft diff stats on tree v1: %+v", draftRes.Stats)
+	}
+}
+
 type interopCase struct {
 	Name            string                `json:"name"`
 	Strategy        textcas.ChunkStrategy `json:"strategy"`

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
 
 // SchemaVersion is the current TextCAS manifest schema version (v0.1 / Schema 1).
@@ -38,6 +39,7 @@ var (
 	ErrUnsupportedSchema        = errors.New("unsupported manifest schema")
 	ErrUnsupportedHashAlg       = errors.New("unsupported hash algorithm")
 	ErrUnsupportedEntryType     = errors.New("unsupported manifest entry type")
+	ErrInvalidTree              = errors.New("invalid tree")
 	ErrInvalidVersion           = errors.New("invalid version number")
 	ErrInvalidParentVersion     = errors.New("invalid parent_version")
 	ErrInvalidRestoredFrom      = errors.New("invalid restored_from")
@@ -246,10 +248,31 @@ func (m *Manifest) ValidateStructure() error {
 	for _, entry := range m.Entries {
 		switch entry.Type {
 		case EntryTypeInline:
-			computed += uint64(len(entry.Text))
-		case EntryTypeChunk, EntryTypeTree:
+			if !utf8.ValidString(entry.Text) {
+				return fmt.Errorf("%w: inline entry text is not valid UTF-8", ErrInvalidUTF8)
+			}
+			l := uint64(len(entry.Text))
+			if computed > ^uint64(0)-l {
+				return fmt.Errorf("%w: size overflow", ErrInvalidTree)
+			}
+			computed += l
+		case EntryTypeChunk:
 			if err := ValidateHash(entry.Hash); err != nil {
 				return err
+			}
+			if computed > ^uint64(0)-entry.Size {
+				return fmt.Errorf("%w: size overflow", ErrInvalidTree)
+			}
+			computed += entry.Size
+		case EntryTypeTree:
+			if err := ValidateHash(entry.Hash); err != nil {
+				return err
+			}
+			if entry.Size == 0 || entry.Depth == nil || *entry.Depth < 1 || *entry.Depth > MaxTreeDepth {
+				return fmt.Errorf("%w: invalid depth or empty subtree", ErrInvalidTree)
+			}
+			if computed > ^uint64(0)-entry.Size {
+				return fmt.Errorf("%w: size overflow", ErrInvalidTree)
 			}
 			computed += entry.Size
 		default:
