@@ -1296,9 +1296,14 @@ func entrySignatures(alg HashAlg, entries []ManifestEntry) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			sigs[i] = h
-		case EntryTypeChunk, EntryTypeTree:
-			sigs[i] = e.Hash
+			sigs[i] = fmt.Sprintf("leaf:%s:%d", h, len(e.Text))
+		case EntryTypeChunk:
+			sigs[i] = fmt.Sprintf("leaf:%s:%d", e.Hash, e.Size)
+		case EntryTypeTree:
+			if e.Depth == nil {
+				return nil, fmt.Errorf("%w: missing tree depth", ErrInvalidTree)
+			}
+			sigs[i] = fmt.Sprintf("tree:%d:%s:%d", *e.Depth, e.Hash, e.Size)
 		default:
 			return nil, fmt.Errorf("%w: %q", ErrUnsupportedEntryType, e.Type)
 		}
