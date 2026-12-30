@@ -106,7 +106,7 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
 - `save_version` accepts `skip_if_unchanged: bool` (default `false` for backward compatibility).
 - When `skip_if_unchanged = true`:
   - `expected_version` (if provided) MUST be checked **first**; a stale `expected_version` MUST still fail with a version-conflict error even when the latest version happens to have identical content.
-  - If a latest version already exists and its `(hash_alg, total_bytes, content_hash)` matches the incoming content (checked atomically inside the manifest write critical section so concurrent identical saves cannot both append), no new version is appended; the operation returns the existing latest `Manifest` with `unchanged = true` (and skips chunk writes on the non-racing fast path, yielding `chunks_written = 0`).
+  - If a latest version already exists and its `(hash_alg, total_bytes, content_hash)` matches the incoming content (checked atomically inside the manifest write critical section so concurrent identical saves cannot both append), no new version is appended; before reporting `unchanged = true`, the service MUST verify the returned manifest and all of its referenced chunks against `(hash, size)` and UTF-8 rules (rejecting corrupted or missing chunks without appending a new version, while performing zero chunk writes on the non-racing fast path, yielding `chunks_written = 0`).
   - If the document does not yet exist (`actual == 0`), `v1` is created normally with `unchanged = false`.
 - When `skip_if_unchanged = false`, saving identical content still appends a new version (`unchanged = false`).
 - `restore` always appends a new version recording `restored_from = target_version` (subject to `expected_version` validation when provided).
