@@ -1254,7 +1254,7 @@ impl AtomicGc for PostgresStore {
 
         let mut inserted = 0u64;
         let mut skipped = 0u64;
-        for (m, already_exists) in manifests.iter().zip(existing_flags.into_iter()) {
+        for (m, already_exists) in manifests.iter().zip(existing_flags) {
             if already_exists {
                 skipped += 1;
                 continue;

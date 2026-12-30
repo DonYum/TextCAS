@@ -1445,7 +1445,7 @@ impl AtomicGc for SqliteStore {
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         )
                         .map_err(map_sqlite_tx_err)?;
-                    for (m, already_exists) in manifests.iter().zip(existing_flags.into_iter()) {
+                    for (m, already_exists) in manifests.iter().zip(existing_flags) {
                         if already_exists {
                             skipped += 1;
                             continue;
