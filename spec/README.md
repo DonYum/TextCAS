@@ -150,9 +150,8 @@ removes the container on exit. The tampering tests need the disposable admin
 connection. Run the standalone comparison only on a test database, as it adds
 new immutable records under separate, fresh scopes for each direction on every run.
 
-For an existing UTF-8 database, have the owner install the schema once. Use
-a trusted search path and grant the application schema USAGE and only SELECT
-and INSERT on the two tables. Scope checks are enforced by the application.
+For an existing UTF-8 database, have the owner install (or re-run to upgrade from v0.1) the schema once. Use
+a trusted search path and grant the application schema USAGE and `SELECT`, `INSERT`, `DELETE` on the two tables (do not grant `UPDATE`). Scope checks are enforced by the application.
 Authenticate callers before choosing their scope. Direct SQL clients with
 table privileges can access all tenants.
 
@@ -194,3 +193,31 @@ and the expected text. The CLI accepts `--strategy markdown` (default) and
 reading the CLI's rows, and comparing bytes and hashes. Writers may choose
 different partitions for the same text. Compare entries only when reproducing
 the fixture's specific strategy and threshold.
+
+## 9. Lifecycle Management, Mark-and-Sweep GC & Portable NDJSON Archives
+
+### 9.1 Document Deletion, Scope Deletion & Retention Pruning
+
+- **`delete_document(scope_id, doc_id)`**: Deletes all manifests for `(scope_id, doc_id)` without immediately deleting chunks (shared chunks remain intact for sibling documents; run `gc` to reclaim orphans).
+- **`delete_scope(scope_id)`**: Deletes all manifests first and then all chunks strictly inside `scope_id`. Never touches other scopes.
+- **`prune_document` / `prune_scope`** (`PrunePolicy { retain_latest_n, retain_after, dry_run }`):
+  - Always preserves at least the latest version of every document (use `delete_document` for full removal).
+  - When both `retain_latest_n` and `retain_after` are provided, union semantics apply and a contiguous suffix `[min_retained..=latest]` is retained so surviving history has zero interior gaps.
+  - Surviving manifests are never mutated: `parent_version` and `restored_from` values `< min_retained` remain valid historical pointers, while any interior gap or dangling reference `>= min_retained` still fails `verify`.
+
+### 9.2 Scope-Isolated Mark-and-Sweep GC
+
+- `gc(scope_id, GcOptions { dry_run, min_age })` returns `GcReport { scanned_manifests, reachable_chunks, reclaimed_chunks, reclaimed_bytes, dry_run }`.
+- Strictly scoped to `scope_id`; snapshots candidate chunks **before** scanning live manifests (including recursive `tree` entries), and enforces `min_age` inside the backend delete critical section so concurrent in-flight writes within the grace period are never reclaimed.
+- `dry_run = true` performs zero deletes.
+
+### 9.3 Portable NDJSON Archive Format (`textcas-ndjson`, Schema 1)
+
+Line-delimited UTF-8 JSON stream (`header` → `chunk*` → `manifest*` → `footer`):
+
+1. **`header`**: `{"type":"header","format":"textcas-ndjson","schema":1,"hash_alg":"sha256","scope_id":"...","doc_id":null,"exported_at":"..."}`
+2. **`chunk`** (deduplicated, sorted by ascending `hash`): `{"type":"chunk","hash":"<64-hex>","size":612,"text":"..."}`
+3. **`manifest`** (sorted by `(doc_id, version)` ascending): `{"type":"manifest","manifest":{...Schema 1 Manifest...}}`
+4. **`footer`**: `{"type":"footer","documents":N,"manifests":M,"chunks":K,"chunk_bytes":B,"archive_hash":"<sha256 of all preceding lines + LF>"}`
+
+Importers MUST verify every chunk's SHA-256, byte length, and UTF-8 validity, verify every manifest's structure and `content_hash`, verify `footer` counts and `archive_hash`, preserve exact original version numbers (including pruned suffixes), skip identical pre-existing versions idempotently, and abort with an integrity error before writing on any conflict or tampering.

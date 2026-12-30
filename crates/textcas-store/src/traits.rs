@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -241,3 +242,169 @@ pub trait ManifestStore: Send + Sync {
     /// List summaries for all documents stored under `scope_id`, ordered by `doc_id` ascending.
     async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError>;
 }
+
+/// Metadata for a physically stored chunk within a single scope, used by Mark-and-Sweep GC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunkMeta {
+    pub hash: ChunkHash,
+    pub size: u64,
+    /// Creation timestamp as UTC `(unix_secs, subsec_nanos)`.
+    pub created_at_unix: (i64, u32),
+}
+
+/// Outcome of [`ManifestMaintenance::put_manifest_exact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportManifestOutcome {
+    /// The manifest did not previously exist and was inserted.
+    Inserted,
+    /// An identical manifest already existed at `(scope_id, doc_id, version)` and was skipped.
+    SkippedIdentical,
+}
+
+/// Retention policy for pruning old versions of a document or scope.
+///
+/// Semantics:
+/// - Always keeps at least the latest version of every document (use `delete_document` to remove
+///   an entire document).
+/// - When both `retain_latest_n` and `retain_after` are specified, versions matching EITHER
+///   condition are retained (union), keeping a contiguous suffix `[min_retained..=latest]` so
+///   the surviving history has no interior gaps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunePolicy {
+    /// Keep at least the latest `N` versions (effective floor is 1).
+    pub retain_latest_n: Option<usize>,
+    /// Keep versions whose `created_at` timestamp is at or after this RFC 3339 timestamp.
+    pub retain_after: Option<String>,
+    /// When `true`, compute prune counts without deleting any manifests.
+    pub dry_run: bool,
+}
+
+/// Result of [`crate::TextCas::delete_document`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteDocumentReport {
+    pub scope_id: String,
+    pub doc_id: String,
+    pub deleted_versions: u64,
+}
+
+/// Result of [`crate::TextCas::delete_scope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteScopeReport {
+    pub scope_id: String,
+    pub deleted_documents: u64,
+    pub deleted_versions: u64,
+    pub deleted_chunks: u64,
+    pub deleted_chunk_bytes: u64,
+}
+
+/// Result of [`crate::TextCas::prune_document`] or [`crate::TextCas::prune_scope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub scope_id: String,
+    pub doc_id: Option<String>,
+    pub scanned_documents: u64,
+    pub pruned_documents: u64,
+    pub pruned_versions: u64,
+    pub retained_versions: u64,
+    pub dry_run: bool,
+}
+
+/// Configuration for scope-isolated Mark-and-Sweep GC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcOptions {
+    /// When `true`, compute reclaimable chunks without deleting any data.
+    pub dry_run: bool,
+    /// Grace period: unreferenced chunks younger than `min_age` are never deleted, protecting
+    /// concurrent writers whose chunks have landed before their manifest commits.
+    pub min_age: Duration,
+}
+
+/// Report returned by [`crate::TextCas::gc`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub scanned_manifests: u64,
+    pub reachable_chunks: u64,
+    pub reclaimed_chunks: u64,
+    pub reclaimed_bytes: u64,
+    pub dry_run: bool,
+}
+
+/// Optional lifecycle and migration extensions for [`ManifestStore`] implementations.
+///
+/// Kept separate from [`ManifestStore`] so append-only / read-only stores remain minimal while
+/// supporting full lifecycle operations even when `ManifestStore` and `ChunkStore` are distinct
+/// backends.
+#[async_trait]
+pub trait ManifestMaintenance: Send + Sync {
+    /// Delete all version manifests for `(scope_id, doc_id)`. Returns deleted version count.
+    async fn delete_document_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, StoreError>;
+
+    /// Delete all manifests across all documents strictly within `scope_id`.
+    /// Returns `(deleted_documents, deleted_versions)`.
+    async fn delete_scope_manifests(&self, scope_id: &str) -> Result<(u64, u64), StoreError>;
+
+    /// Delete the specified version numbers for `(scope_id, doc_id)`.
+    /// Returns the number of deleted versions.
+    async fn delete_manifest_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        versions: &[u64],
+    ) -> Result<u64, StoreError>;
+
+    /// List all full manifests in `scope_id` ordered by `(doc_id, version)` ascending.
+    async fn list_scope_manifests(&self, scope_id: &str) -> Result<Vec<Manifest>, StoreError>;
+
+    /// List all full manifests for `(scope_id, doc_id)` ordered by `version` ascending.
+    async fn list_doc_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<Manifest>, StoreError>;
+
+    /// Insert an exact pre-built manifest preserving its original `version`, `parent_version`,
+    /// `restored_from`, `created_at`, and metadata.
+    ///
+    /// If `(scope_id, doc_id, version)` already exists with identical content and metadata,
+    /// returns [`ImportManifestOutcome::SkippedIdentical`]. If it exists with differing content
+    /// or metadata, returns [`StoreError::Integrity`].
+    async fn put_manifest_exact(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<ImportManifestOutcome, StoreError>;
+}
+
+/// Optional lifecycle and GC extensions for [`ChunkStore`] implementations.
+#[async_trait]
+pub trait ChunkMaintenance: Send + Sync {
+    /// List metadata for all chunks stored strictly within `scope_id`.
+    async fn list_scope_chunks(&self, scope_id: &str) -> Result<Vec<StoredChunkMeta>, StoreError>;
+
+    /// Delete the specified chunk hashes strictly within `scope_id`.
+    ///
+    /// When `created_before_unix` is `Some(cutoff)`, implementations MUST enforce inside their
+    /// delete critical section that only chunks created at or before `cutoff` are removed,
+    /// preventing TOCTOU races with concurrent writes.
+    ///
+    /// Returns `(deleted_chunks, deleted_bytes)`.
+    async fn delete_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+        created_before_unix: Option<(i64, u32)>,
+    ) -> Result<(u64, u64), StoreError>;
+
+    /// Delete all chunks strictly within `scope_id`.
+    /// Returns `(deleted_chunks, deleted_bytes)`.
+    async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError>;
+}
+
+/// Unified maintenance trait automatically implemented for any backend implementing both
+/// [`ManifestMaintenance`] and [`ChunkMaintenance`].
+pub trait MaintenanceStore: ManifestMaintenance + ChunkMaintenance {}
+
+impl<T: ManifestMaintenance + ChunkMaintenance> MaintenanceStore for T {}

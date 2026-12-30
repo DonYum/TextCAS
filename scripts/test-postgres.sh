@@ -33,7 +33,7 @@ CREATE TRIGGER reset_order BEFORE INSERT ON textcas_chunks
 CREATE TRIGGER check_order BEFORE INSERT ON textcas_chunks
     FOR EACH ROW EXECUTE FUNCTION textcas_test_order();
 CREATE ROLE textcas_app LOGIN;
-GRANT SELECT, INSERT ON textcas_chunks, textcas_manifests TO textcas_app;
+GRANT SELECT, INSERT, DELETE ON textcas_chunks, textcas_manifests TO textcas_app;
 SQL
 cargo test --workspace --locked --features postgres -- --include-ignored
 python3 scripts/interop.py "${CARGO_TARGET_DIR:-target}/debug/textcas"

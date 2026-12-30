@@ -83,13 +83,33 @@ impl<'de> Deserialize<'de> for ChunkHash {
 
 /// Compute the cryptographic digest of raw bytes using the specified algorithm.
 pub fn hash_bytes(alg: HashAlg, bytes: &[u8]) -> ChunkHash {
-    match alg {
-        HashAlg::Sha256 => {
-            let mut hasher = Sha256::new();
-            hasher.update(bytes);
-            let digest = hasher.finalize();
-            ChunkHash(hex::encode(digest))
+    let mut hasher = StreamHasher::new(alg);
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+/// Incremental streaming cryptographic hasher supporting [`HashAlg`].
+#[derive(Debug, Clone)]
+pub struct StreamHasher {
+    inner: Sha256,
+}
+
+impl StreamHasher {
+    pub fn new(alg: HashAlg) -> Self {
+        match alg {
+            HashAlg::Sha256 => Self {
+                inner: Sha256::new(),
+            },
         }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    pub fn finalize(self) -> ChunkHash {
+        let digest = self.inner.finalize();
+        ChunkHash(hex::encode(digest))
     }
 }
 

@@ -69,6 +69,14 @@ textcas restore charter.md 1 --expected-version 2
 textcas get charter.md
 textcas verify
 textcas stats
+
+# 5. Lifecycle management, scope-isolated Mark-and-Sweep GC & portable NDJSON migration
+textcas prune charter.md --retain-latest 10 --dry-run
+textcas rm old-draft.md
+textcas gc --min-age 5m --dry-run
+textcas gc --min-age 5m
+textcas export --scope default --output backup.ndjson
+textcas --backend fs --store ./target-fs import --input backup.ndjson
 ```
 
 > Backward compatibility: v0.1 aliases `save` (`put`), `--skip-if-unchanged` (`--skip-unchanged`), `list <doc_id>` (`log`), and `inspect <doc_id>` remain supported.
