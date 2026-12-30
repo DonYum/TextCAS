@@ -5,12 +5,14 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use tempfile::TempDir;
 use textcas_core::{
-    hash_bytes, ChunkHash, ChunkPayload, DiffOptions, HashAlg, InlineSpanKind, ManifestEntry,
+    hash_bytes, ChunkHash, ChunkPayload, CoreError, DiffOptions, HashAlg, InlineSpanKind, Manifest,
+    ManifestEntry, VersionSummary,
 };
 use textcas_store::{
-    ChunkStore, FsStore, InMemoryStore, ManifestDraft, ManifestStore, SaveOptions, SqliteStore,
-    StoreError, TextCas,
+    AppendResult, ChunkStore, FsStore, InMemoryStore, ManifestDraft, ManifestStore, SaveOptions,
+    SqliteStore, StoreError, TextCas,
 };
+use tokio::sync::Barrier;
 
 fn sample_v1() -> String {
     let p1 = "第一段长文本用于验证内容寻址分块、跨版本块复用与两阶段跳过机制。".repeat(12);
@@ -286,10 +288,13 @@ where
     assert_eq!(rb.chunks_reused, 0);
 
     // 9. Concurrent appends allocate unique monotonic versions 1..=8 with zero conflicts.
+    let append_barrier = Arc::new(Barrier::new(8));
     let mut handles = Vec::new();
     for i in 0..8 {
         let c = cas.clone();
+        let b = Arc::clone(&append_barrier);
         handles.push(tokio::spawn(async move {
+            b.wait().await;
             c.save_version(
                 scope_a,
                 "concurrent-doc",
@@ -470,10 +475,13 @@ where
 
     // Concurrent expected_version=0 race: exactly one writer wins v1, rest get VersionConflict.
     let race_create_doc = "occ-race-create.md";
+    let create_barrier = Arc::new(Barrier::new(8));
     let mut race_handles = Vec::new();
     for i in 0..8 {
         let c = cas.clone();
+        let b = Arc::clone(&create_barrier);
         race_handles.push(tokio::spawn(async move {
+            b.wait().await;
             c.save_version(
                 scope_a,
                 race_create_doc,
@@ -512,10 +520,13 @@ where
     );
 
     // Concurrent expected_version=1 race (mix of save and restore): exactly one wins v2.
+    let update_barrier = Arc::new(Barrier::new(8));
     let mut update_handles = Vec::new();
     for i in 0..8 {
         let c = cas.clone();
+        let b = Arc::clone(&update_barrier);
         update_handles.push(tokio::spawn(async move {
+            b.wait().await;
             if i % 2 == 0 {
                 c.save_version(
                     scope_a,
@@ -642,11 +653,14 @@ where
     ));
 
     // Concurrent identical saves with skip_if_unchanged=true produce only ONE new version (v3).
+    let dedup_barrier = Arc::new(Barrier::new(8));
     let mut dedup_handles = Vec::new();
     for _ in 0..8 {
         let c = cas.clone();
         let body = dedup_text_b.clone();
+        let b = Arc::clone(&dedup_barrier);
         dedup_handles.push(tokio::spawn(async move {
+            b.wait().await;
             c.save_version(
                 scope_a,
                 dedup_doc,
@@ -840,12 +854,12 @@ where
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn memory_store_passes_full_contract() {
     run_backend_contract(InMemoryStore::new()).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_store_passes_full_contract_and_reopen() {
     let dir = TempDir::new().unwrap();
     let store = FsStore::open(dir.path()).unwrap();
@@ -1130,7 +1144,7 @@ async fn sqlite_rejects_corrupted_chunk_reuse_and_manifest_tampering() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_store_passes_full_contract_and_reopen() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("textcas.db");
@@ -1148,7 +1162,7 @@ async fn sqlite_store_passes_full_contract_and_reopen() {
     assert_eq!(latest.text, sample_v1());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fs_independent_handles_enforce_expected_version_atomically() {
     // Independent FsStore handles have separate in-process mutexes, exercising the atomic
     // filesystem `hard_link` conflict path used across OS processes.
@@ -1157,11 +1171,14 @@ async fn fs_independent_handles_enforce_expected_version_atomically() {
     let scope = "multi-proc-fs";
     let doc = "shared-doc";
 
+    let barrier = Arc::new(Barrier::new(6));
     let mut handles = Vec::new();
     for i in 0..6 {
         let store = FsStore::open(dir.path()).unwrap();
         let cas = TextCas::new(store.clone(), store);
+        let b = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
+            b.wait().await;
             cas.save_version(
                 scope,
                 doc,
@@ -1197,20 +1214,27 @@ async fn fs_independent_handles_enforce_expected_version_atomically() {
     assert_eq!(conflicts, 5);
 }
 
-#[tokio::test]
-async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_independent_connections_handle_cold_start_occ_dedup_and_reverse_chunks() {
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("multi-conn.db");
-    let _init = SqliteStore::open(&db_path).unwrap();
+    let db_path = dir.path().join("cold-start-multi-conn.db");
+    // Intentionally do NOT pre-create `db_path`: all 6 connections race on cold-start init.
     let scope = "multi-conn-sqlite";
     let doc = "shared-doc";
 
-    // 1. Concurrent expected_version=0 across 6 independent SQLite connections.
+    // 1. Cold-start concurrent expected_version=0 across 6 independent SQLite connections.
+    let create_barrier = Arc::new(Barrier::new(6));
     let mut create_handles = Vec::new();
     for i in 0..6 {
-        let store = SqliteStore::open(&db_path).unwrap();
-        let cas = TextCas::new(store.clone(), store);
+        let path = db_path.clone();
+        let b = Arc::clone(&create_barrier);
         create_handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .expect("cold-start SqliteStore::open must not fail with database is locked");
+            let cas = TextCas::new(store.clone(), store);
             cas.save_version(
                 scope,
                 doc,
@@ -1244,7 +1268,49 @@ async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
     assert_eq!(winners, 1);
     assert_eq!(conflicts, 5);
 
-    // 2. Concurrent reverse-order chunk writes across independent connections.
+    // 2. Concurrent skip_if_unchanged=true across 6 independent SQLite connections.
+    let dedup_body = format!("# Shared Dedup v2\n\n{}\n", "d".repeat(320));
+    let dedup_barrier = Arc::new(Barrier::new(6));
+    let mut dedup_handles = Vec::new();
+    for _ in 0..6 {
+        let path = db_path.clone();
+        let body = dedup_body.clone();
+        let b = Arc::clone(&dedup_barrier);
+        dedup_handles.push(tokio::spawn(async move {
+            let store = SqliteStore::open(&path).unwrap();
+            let cas = TextCas::new(store.clone(), store);
+            b.wait().await;
+            cas.save_version(
+                scope,
+                doc,
+                &body,
+                SaveOptions {
+                    skip_if_unchanged: true,
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut created = 0usize;
+    let mut skipped = 0usize;
+    for h in dedup_handles {
+        let res = h.await.unwrap();
+        assert_eq!(res.manifest.version, 2);
+        if res.unchanged {
+            skipped += 1;
+        } else {
+            created += 1;
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(skipped, 5);
+    let check_store = SqliteStore::open(&db_path).unwrap();
+    let check_cas = TextCas::new(check_store.clone(), check_store);
+    assert_eq!(check_cas.list_versions(scope, doc).await.unwrap().len(), 2);
+
+    // 3. Concurrent reverse-order chunk writes across independent connections.
     let blocks: Vec<String> = (0..6)
         .map(|i| format!("sqlite-multi-conn-block-{}-{}", i, "m".repeat(300)))
         .collect();
@@ -1253,6 +1319,7 @@ async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
     rev_blocks.reverse();
     let rev_text = rev_blocks.join("\n\n") + "\n";
 
+    let chunk_barrier = Arc::new(Barrier::new(6));
     let mut chunk_handles = Vec::new();
     for i in 0..6 {
         let store = SqliteStore::open(&db_path).unwrap();
@@ -1263,7 +1330,9 @@ async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
             rev_text.clone()
         };
         let d = format!("rev-doc-{}", i);
+        let b = Arc::clone(&chunk_barrier);
         chunk_handles.push(tokio::spawn(async move {
+            b.wait().await;
             let res = cas
                 .save_version(scope, &d, &text, SaveOptions::default())
                 .await
@@ -1293,4 +1362,376 @@ async fn postgres_store_passes_full_contract() {
             .text,
         sample_v1()
     );
+}
+
+#[tokio::test]
+async fn fs_skip_if_unchanged_rejects_corrupted_and_missing_chunks() {
+    let scope = "tenant-corrupt";
+    let doc = "doc-a";
+    let original = "a".repeat(300);
+
+    enum Fault {
+        SameLen,
+        Truncated,
+        Missing,
+    }
+
+    for (label, fault) in [
+        ("same_len", Fault::SameLen),
+        ("truncated", Fault::Truncated),
+        ("missing", Fault::Missing),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let counter = CountingChunkStore::new(store.clone());
+        let cas = TextCas::new(store.clone(), counter.clone());
+
+        let r1 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.manifest.version, 1);
+        let chunk_hash = match &r1.manifest.entries[0] {
+            ManifestEntry::Chunk { hash, .. } => hash.clone(),
+            _ => panic!("expected chunk entry"),
+        };
+        let scope_hash = textcas_core::hash_str(HashAlg::Sha256, scope);
+        let chunk_file = dir
+            .path()
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("chunks")
+            .join(&chunk_hash.as_str()[0..2])
+            .join(chunk_hash.as_str());
+
+        match fault {
+            Fault::SameLen => std::fs::write(&chunk_file, "b".repeat(300)).unwrap(),
+            Fault::Truncated => std::fs::write(&chunk_file, "a".repeat(100)).unwrap(),
+            Fault::Missing => std::fs::remove_file(&chunk_file).unwrap(),
+        }
+
+        // Conflict precedence is preserved even when the latest version's chunk is damaged.
+        counter.reset();
+        let err = cas
+            .save_version(
+                scope,
+                doc,
+                &original,
+                SaveOptions {
+                    expected_version: Some(0),
+                    skip_if_unchanged: true,
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+            .expect_err("stale expected_version must still conflict");
+        assert!(matches!(
+            err,
+            StoreError::VersionConflict {
+                expected: 0,
+                actual: 1,
+                ..
+            }
+        ));
+        assert_eq!(counter.put_calls(), 0);
+
+        // Matching expected_version + skip_if_unchanged MUST fail with integrity error and zero writes.
+        for exp in [Some(1), None] {
+            counter.reset();
+            let err = cas
+                .save_version(
+                    scope,
+                    doc,
+                    &original,
+                    SaveOptions {
+                        expected_version: exp,
+                        skip_if_unchanged: true,
+                        ..SaveOptions::default()
+                    },
+                )
+                .await
+                .expect_err(&format!("fs {} (exp={:?}) must reject damaged chunk", label, exp));
+            match fault {
+                Fault::SameLen => {
+                    assert!(matches!(err, StoreError::Core(CoreError::HashMismatch { .. })));
+                }
+                Fault::Truncated => {
+                    assert!(matches!(err, StoreError::Core(CoreError::SizeMismatch { .. })));
+                }
+                Fault::Missing => {
+                    assert!(matches!(err, StoreError::Core(CoreError::MissingChunk { .. })));
+                }
+            }
+            assert_eq!(counter.put_calls(), 0, "fs {}: must perform zero chunk writes", label);
+            assert_eq!(cas.list_versions(scope, doc).await.unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_skip_if_unchanged_rejects_corrupted_and_missing_chunks() {
+    let scope = "tenant-corrupt";
+    let doc = "doc-a";
+    let original = "a".repeat(300);
+
+    enum Fault {
+        SameLen,
+        Truncated,
+        Missing,
+    }
+
+    for (label, fault) in [
+        ("same_len", Fault::SameLen),
+        ("truncated", Fault::Truncated),
+        ("missing", Fault::Missing),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("corrupt.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let counter = CountingChunkStore::new(store.clone());
+        let cas = TextCas::new(store.clone(), counter.clone());
+
+        let r1 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        let chunk_hash = match &r1.manifest.entries[0] {
+            ManifestEntry::Chunk { hash, .. } => hash.clone(),
+            _ => panic!("expected chunk entry"),
+        };
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            match fault {
+                Fault::SameLen => {
+                    conn.execute(
+                        "UPDATE chunks SET data = ?1 WHERE scope_id = ?2 AND hash = ?3",
+                        rusqlite::params!["b".repeat(300).into_bytes(), scope, chunk_hash.as_str()],
+                    )
+                    .unwrap();
+                }
+                Fault::Truncated => {
+                    conn.execute(
+                        "UPDATE chunks SET data = ?1 WHERE scope_id = ?2 AND hash = ?3",
+                        rusqlite::params!["a".repeat(100).into_bytes(), scope, chunk_hash.as_str()],
+                    )
+                    .unwrap();
+                }
+                Fault::Missing => {
+                    conn.execute(
+                        "DELETE FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                        rusqlite::params![scope, chunk_hash.as_str()],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        // Conflict precedence is preserved even when the latest version's chunk is damaged.
+        counter.reset();
+        let err = cas
+            .save_version(
+                scope,
+                doc,
+                &original,
+                SaveOptions {
+                    expected_version: Some(0),
+                    skip_if_unchanged: true,
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+            .expect_err("stale expected_version must still conflict");
+        assert!(matches!(
+            err,
+            StoreError::VersionConflict {
+                expected: 0,
+                actual: 1,
+                ..
+            }
+        ));
+        assert_eq!(counter.put_calls(), 0);
+
+        // Matching expected_version + skip_if_unchanged MUST fail with integrity error and zero writes.
+        for exp in [Some(1), None] {
+            counter.reset();
+            let err = cas
+                .save_version(
+                    scope,
+                    doc,
+                    &original,
+                    SaveOptions {
+                        expected_version: exp,
+                        skip_if_unchanged: true,
+                        ..SaveOptions::default()
+                    },
+                )
+                .await
+                .expect_err(&format!(
+                    "sqlite {} (exp={:?}) must reject damaged chunk",
+                    label, exp
+                ));
+            match fault {
+                Fault::SameLen => {
+                    assert!(matches!(err, StoreError::Core(CoreError::HashMismatch { .. })));
+                }
+                Fault::Truncated => {
+                    assert!(matches!(err, StoreError::Core(CoreError::SizeMismatch { .. })));
+                }
+                Fault::Missing => {
+                    assert!(matches!(err, StoreError::Core(CoreError::MissingChunk { .. })));
+                }
+            }
+            assert_eq!(
+                counter.put_calls(),
+                0,
+                "sqlite {}: must perform zero chunk writes",
+                label
+            );
+            assert_eq!(cas.list_versions(scope, doc).await.unwrap().len(), 1);
+        }
+    }
+}
+
+/// Simulates a concurrent dedup race where `get_latest_manifest` misses the fast path (`None`),
+/// then `append_manifest` returns `unchanged = true` with a manifest whose chunk is damaged or
+/// missing in the chunk store.
+#[derive(Clone)]
+struct RacingUnchangedManifestStore {
+    returned_manifest: Manifest,
+}
+
+#[async_trait]
+impl ManifestStore for RacingUnchangedManifestStore {
+    async fn append_manifest(&self, _draft: ManifestDraft) -> Result<AppendResult, StoreError> {
+        Ok(AppendResult {
+            manifest: self.returned_manifest.clone(),
+            unchanged: true,
+        })
+    }
+
+    async fn get_manifest(
+        &self,
+        _scope_id: &str,
+        _doc_id: &str,
+        _version: u64,
+    ) -> Result<Option<Manifest>, StoreError> {
+        Ok(Some(self.returned_manifest.clone()))
+    }
+
+    async fn get_latest_manifest(
+        &self,
+        _scope_id: &str,
+        _doc_id: &str,
+    ) -> Result<Option<Manifest>, StoreError> {
+        // Force `save_version` past the fast-path so it hits `append_manifest` -> `unchanged=true`.
+        Ok(None)
+    }
+
+    async fn list_manifests(
+        &self,
+        _scope_id: &str,
+        _doc_id: &str,
+    ) -> Result<Vec<VersionSummary>, StoreError> {
+        Ok(vec![self.returned_manifest.summary()])
+    }
+}
+
+#[derive(Clone)]
+struct FaultyReadChunkStore {
+    inner: InMemoryStore,
+    override_get: Option<Vec<u8>>,
+    drop_on_get: bool,
+}
+
+#[async_trait]
+impl ChunkStore for FaultyReadChunkStore {
+    async fn put_chunks(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+    ) -> Result<usize, StoreError> {
+        self.inner.put_chunks(scope_id, chunks).await
+    }
+
+    async fn get_chunks(
+        &self,
+        scope_id: &str,
+        hashes: &[ChunkHash],
+    ) -> Result<HashMap<ChunkHash, Vec<u8>>, StoreError> {
+        if self.drop_on_get {
+            return Ok(HashMap::new());
+        }
+        let mut map = self.inner.get_chunks(scope_id, hashes).await?;
+        if let Some(ref corrupt) = self.override_get {
+            for val in map.values_mut() {
+                *val = corrupt.clone();
+            }
+        }
+        Ok(map)
+    }
+
+    async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
+        self.inner.has_chunk(scope_id, hash).await
+    }
+}
+
+#[tokio::test]
+async fn concurrent_dedup_return_path_rejects_corrupted_and_missing_chunks() {
+    let scope = "race-verify";
+    let doc = "doc";
+    let original = "a".repeat(300);
+
+    // Produce a valid v1 manifest first.
+    let seed = InMemoryStore::new();
+    let seed_cas = TextCas::new(seed.clone(), seed);
+    let r1 = seed_cas
+        .save_version(scope, doc, &original, SaveOptions::default())
+        .await
+        .unwrap();
+
+    // Case 1: Concurrent dedup returns `unchanged=true`, but stored chunk read back is corrupted.
+    let manifest_store = RacingUnchangedManifestStore {
+        returned_manifest: r1.manifest.clone(),
+    };
+    let corrupt_chunks = FaultyReadChunkStore {
+        inner: InMemoryStore::new(),
+        override_get: Some("b".repeat(300).into_bytes()),
+        drop_on_get: false,
+    };
+    let cas_corrupt = TextCas::new(manifest_store.clone(), corrupt_chunks);
+    let err = cas_corrupt
+        .save_version(
+            scope,
+            doc,
+            &original,
+            SaveOptions {
+                skip_if_unchanged: true,
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("concurrent dedup path must reject corrupted chunk");
+    assert!(matches!(err, StoreError::Core(CoreError::HashMismatch { .. })));
+
+    // Case 2: Concurrent dedup returns `unchanged=true`, but referenced chunk is missing.
+    let missing_chunks = FaultyReadChunkStore {
+        inner: InMemoryStore::new(),
+        override_get: None,
+        drop_on_get: true,
+    };
+    let cas_missing = TextCas::new(manifest_store, missing_chunks);
+    let err = cas_missing
+        .save_version(
+            scope,
+            doc,
+            &original,
+            SaveOptions {
+                skip_if_unchanged: true,
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("concurrent dedup path must reject missing chunk");
+    assert!(matches!(err, StoreError::Core(CoreError::MissingChunk { .. })));
 }

@@ -138,6 +138,9 @@ where
                         && existing.total_bytes == draft.total_bytes
                         && existing.content_hash == draft.content_hash
                     {
+                        // Verify the returned manifest and all referenced chunks before
+                        // reporting `unchanged = true`, performing zero writes.
+                        self.verify_manifest_chunks(scope_id, &existing).await?;
                         return Ok(SaveResult {
                             manifest: existing,
                             chunks_written: 0,
@@ -159,6 +162,12 @@ where
         let chunks_reused = unique_chunk_count.saturating_sub(chunks_written);
 
         let appended = self.manifests.append_manifest(draft).await?;
+        if appended.unchanged {
+            appended.manifest.validate_structure()?;
+            appended.manifest.validate_identity(scope_id, doc_id, None)?;
+            self.verify_manifest_chunks(scope_id, &appended.manifest)
+                .await?;
+        }
 
         Ok(SaveResult {
             manifest: appended.manifest,
@@ -420,6 +429,21 @@ where
             self.chunks.get_chunks(scope_id, &required).await?
         };
         Ok(verify_manifest_integrity(&manifest, &chunks)?)
+    }
+
+    async fn verify_manifest_chunks(
+        &self,
+        scope_id: &str,
+        manifest: &Manifest,
+    ) -> Result<(), StoreError> {
+        let required = required_chunk_hashes(manifest)?;
+        let chunks = if required.is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks.get_chunks(scope_id, &required).await?
+        };
+        let _ = verify_manifest_integrity(manifest, &chunks)?;
+        Ok(())
     }
 
     async fn reconstruct_for_manifest(

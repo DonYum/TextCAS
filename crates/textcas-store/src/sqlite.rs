@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -54,6 +56,94 @@ impl std::fmt::Debug for SqliteStore {
     }
 }
 
+const SQLITE_BUSY_MAX_RETRIES: usize = 40;
+static SQLITE_JITTER_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn is_transient_sqlite_lock(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi_err, _)
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn busy_backoff(attempt: usize) -> Duration {
+    let base_ms = 5u64.saturating_mul(1u64 << attempt.min(3));
+    let nonce = SQLITE_JITTER_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mix = (std::process::id() as u64)
+        .wrapping_mul(31)
+        .wrapping_add(nonce.wrapping_mul(17))
+        .wrapping_add((attempt as u64).wrapping_mul(13));
+    Duration::from_millis((base_ms + (mix % 15)).min(60))
+}
+
+fn retry_rusqlite<T, F>(mut op: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Result<T, rusqlite::Error>,
+{
+    for attempt in 0..=SQLITE_BUSY_MAX_RETRIES {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_transient_sqlite_lock(&err) && attempt < SQLITE_BUSY_MAX_RETRIES => {
+                std::thread::sleep(busy_backoff(attempt));
+            }
+            Err(err) => return Err(sqlite_err(err)),
+        }
+    }
+    unreachable!()
+}
+
+enum TxAttemptError {
+    Busy(rusqlite::Error),
+    Fatal(StoreError),
+}
+
+impl From<StoreError> for TxAttemptError {
+    fn from(err: StoreError) -> Self {
+        TxAttemptError::Fatal(err)
+    }
+}
+
+impl From<CoreError> for TxAttemptError {
+    fn from(err: CoreError) -> Self {
+        TxAttemptError::Fatal(StoreError::from(err))
+    }
+}
+
+impl From<serde_json::Error> for TxAttemptError {
+    fn from(err: serde_json::Error) -> Self {
+        TxAttemptError::Fatal(StoreError::from(err))
+    }
+}
+
+fn map_sqlite_tx_err(err: rusqlite::Error) -> TxAttemptError {
+    if is_transient_sqlite_lock(&err) {
+        TxAttemptError::Busy(err)
+    } else {
+        TxAttemptError::Fatal(sqlite_err(err))
+    }
+}
+
+fn retry_tx<T, F>(mut op: F) -> Result<T, StoreError>
+where
+    F: FnMut() -> Result<T, TxAttemptError>,
+{
+    for attempt in 0..=SQLITE_BUSY_MAX_RETRIES {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(TxAttemptError::Busy(_)) if attempt < SQLITE_BUSY_MAX_RETRIES => {
+                std::thread::sleep(busy_backoff(attempt));
+            }
+            Err(TxAttemptError::Busy(err)) => return Err(sqlite_err(err)),
+            Err(TxAttemptError::Fatal(err)) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 impl SqliteStore {
     /// Open or create a SQLite TextCAS database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
@@ -62,7 +152,8 @@ impl SqliteStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path).map_err(sqlite_err)?;
+        let path_ref = path.as_ref();
+        let conn = retry_rusqlite(|| Connection::open(path_ref))?;
         Self::init(conn)
     }
 
@@ -72,16 +163,45 @@ impl SqliteStore {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, StoreError> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(sqlite_err)?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(sqlite_err)?;
-        conn.pragma_update(None, "synchronous", "NORMAL")
+    fn init(mut conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(Duration::from_secs(5))
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(sqlite_err)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+
+        // Switching a fresh DB from rollback journal to WAL can immediately return SQLITE_BUSY
+        // (bypassing busy_timeout on SHARED->EXCLUSIVE lock upgrade) when multiple processes open
+        // the same brand-new database file concurrently.
+        retry_rusqlite(|| {
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") && !mode.eq_ignore_ascii_case("memory") {
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+            }
+            Ok(())
+        })?;
+
+        retry_rusqlite(|| conn.pragma_update(None, "synchronous", "NORMAL"))?;
+
+        let schema_ready = retry_rusqlite(|| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name IN ('chunks', 'manifests')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(count == 2)
+        })?;
+
+        if !schema_ready {
+            // Run DDL inside BEGIN IMMEDIATE so concurrent cold-start openers serialize cleanly
+            // instead of hitting SHARED->RESERVED upgrade deadlocks.
+            retry_rusqlite(|| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(SCHEMA_SQL)?;
+                tx.commit()
+            })?;
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -113,61 +233,65 @@ impl ChunkStore for SqliteStore {
             let mut guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let tx = guard
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
-            let now = utc_now_rfc3339();
-            let mut inserted = 0usize;
-            {
-                let mut insert_stmt = tx
-                    .prepare_cached(
-                        "INSERT OR IGNORE INTO chunks (scope_id, hash, size, data, created_at) \
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )
-                    .map_err(sqlite_err)?;
-                let mut select_stmt = tx
-                    .prepare_cached(
-                        "SELECT size, data FROM chunks WHERE scope_id = ?1 AND hash = ?2",
-                    )
-                    .map_err(sqlite_err)?;
-                for chunk in &payloads {
-                    let expected_size = chunk.bytes.len() as u64;
-                    let changed = insert_stmt
-                        .execute(params![
-                            &scope,
-                            chunk.hash.as_str(),
-                            expected_size as i64,
-                            &chunk.bytes,
-                            &now,
-                        ])
-                        .map_err(sqlite_err)?;
-                    if changed == 0 {
-                        // Existing chunk (or concurrent insert): verify stored payload before reuse.
-                        let (stored_size, stored_data): (i64, Vec<u8>) = select_stmt
-                            .query_row(params![&scope, chunk.hash.as_str()], |row| {
-                                Ok((row.get(0)?, row.get(1)?))
-                            })
-                            .map_err(sqlite_err)?;
-                        if stored_size < 0 || (stored_size as u64) != expected_size {
-                            return Err(StoreError::from(CoreError::SizeMismatch {
-                                hash: chunk.hash.clone(),
-                                expected: expected_size,
-                                actual: stored_size.max(0) as u64,
-                            }));
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+                let now = utc_now_rfc3339();
+                let mut inserted = 0usize;
+                {
+                    let mut insert_stmt = tx
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO chunks (scope_id, hash, size, data, created_at) \
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    let mut select_stmt = tx
+                        .prepare_cached(
+                            "SELECT size, data FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    for chunk in &payloads {
+                        let expected_size = chunk.bytes.len() as u64;
+                        let changed = insert_stmt
+                            .execute(params![
+                                &scope,
+                                chunk.hash.as_str(),
+                                expected_size as i64,
+                                &chunk.bytes,
+                                &now,
+                            ])
+                            .map_err(map_sqlite_tx_err)?;
+                        if changed == 0 {
+                            // Existing chunk (or concurrent insert): verify stored payload before reuse.
+                            let (stored_size, stored_data): (i64, Vec<u8>) = select_stmt
+                                .query_row(params![&scope, chunk.hash.as_str()], |row| {
+                                    Ok((row.get(0)?, row.get(1)?))
+                                })
+                                .map_err(map_sqlite_tx_err)?;
+                            if stored_size < 0 || (stored_size as u64) != expected_size {
+                                return Err(TxAttemptError::Fatal(StoreError::from(
+                                    CoreError::SizeMismatch {
+                                        hash: chunk.hash.clone(),
+                                        expected: expected_size,
+                                        actual: stored_size.max(0) as u64,
+                                    },
+                                )));
+                            }
+                            let _ = verify_chunk(
+                                HashAlg::Sha256,
+                                &chunk.hash,
+                                expected_size,
+                                &stored_data,
+                            )?;
+                        } else {
+                            inserted += changed;
                         }
-                        let _ = verify_chunk(
-                            HashAlg::Sha256,
-                            &chunk.hash,
-                            expected_size,
-                            &stored_data,
-                        )?;
-                    } else {
-                        inserted += changed;
                     }
                 }
-            }
-            tx.commit().map_err(sqlite_err)?;
-            Ok(inserted)
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok(inserted)
+            })
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
@@ -190,40 +314,43 @@ impl ChunkStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let mut out = HashMap::with_capacity(hashes.len());
+            retry_tx(|| {
+                let mut out = HashMap::with_capacity(hashes.len());
 
-            // Batch in groups of 500 to stay safely below SQLite parameter limits.
-            for batch in hashes.chunks(500) {
-                let placeholders: Vec<String> =
-                    (0..batch.len()).map(|i| format!("?{}", i + 2)).collect();
-                let sql = format!(
-                    "SELECT hash, data FROM chunks WHERE scope_id = ?1 AND hash IN ({})",
-                    placeholders.join(", ")
-                );
-                let mut stmt = guard.prepare(&sql).map_err(sqlite_err)?;
-                let hash_strs: Vec<&str> = batch.iter().map(ChunkHash::as_str).collect();
-                let mut refs: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(hash_strs.len() + 1);
-                refs.push(&scope);
-                for s in &hash_strs {
-                    refs.push(s);
+                // Batch in groups of 500 to stay safely below SQLite parameter limits.
+                for batch in hashes.chunks(500) {
+                    let placeholders: Vec<String> =
+                        (0..batch.len()).map(|i| format!("?{}", i + 2)).collect();
+                    let sql = format!(
+                        "SELECT hash, data FROM chunks WHERE scope_id = ?1 AND hash IN ({})",
+                        placeholders.join(", ")
+                    );
+                    let mut stmt = guard.prepare(&sql).map_err(map_sqlite_tx_err)?;
+                    let hash_strs: Vec<&str> = batch.iter().map(ChunkHash::as_str).collect();
+                    let mut refs: Vec<&dyn rusqlite::ToSql> =
+                        Vec::with_capacity(hash_strs.len() + 1);
+                    refs.push(&scope);
+                    for s in &hash_strs {
+                        refs.push(s);
+                    }
+
+                    let rows = stmt
+                        .query_map(refs.as_slice(), |row| {
+                            let h: String = row.get(0)?;
+                            let data: Vec<u8> = row.get(1)?;
+                            Ok((h, data))
+                        })
+                        .map_err(map_sqlite_tx_err)?;
+
+                    for row in rows {
+                        let (h, data) = row.map_err(map_sqlite_tx_err)?;
+                        let parsed = ChunkHash::parse(h)?;
+                        out.insert(parsed, data);
+                    }
                 }
 
-                let rows = stmt
-                    .query_map(refs.as_slice(), |row| {
-                        let h: String = row.get(0)?;
-                        let data: Vec<u8> = row.get(1)?;
-                        Ok((h, data))
-                    })
-                    .map_err(sqlite_err)?;
-
-                for row in rows {
-                    let (h, data) = row.map_err(sqlite_err)?;
-                    let parsed = ChunkHash::parse(h)?;
-                    out.insert(parsed, data);
-                }
-            }
-
-            Ok(out)
+                Ok(out)
+            })
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
@@ -239,14 +366,15 @@ impl ChunkStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let exists: Option<i64> = guard
-                .query_row(
-                    "SELECT 1 FROM chunks WHERE scope_id = ?1 AND hash = ?2 LIMIT 1",
-                    params![&scope, &hash_str],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
+            let exists: Option<i64> = retry_rusqlite(|| {
+                guard
+                    .query_row(
+                        "SELECT 1 FROM chunks WHERE scope_id = ?1 AND hash = ?2 LIMIT 1",
+                        params![&scope, &hash_str],
+                        |row| row.get(0),
+                    )
+                    .optional()
+            })?;
             Ok(exists.is_some())
         })
         .await
@@ -265,109 +393,117 @@ impl ManifestStore for SqliteStore {
             let mut guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let tx = guard
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(sqlite_err)?;
+            retry_tx(|| {
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
 
-            let latest_row: Option<(i64, String)> = tx
-                .query_row(
-                    "SELECT version, manifest_json FROM manifests \
-                     WHERE scope_id = ?1 AND doc_id = ?2 \
-                     ORDER BY version DESC LIMIT 1",
-                    params![&draft.scope_id, &draft.doc_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                let latest_row: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT version, manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 \
+                         ORDER BY version DESC LIMIT 1",
+                        params![&draft.scope_id, &draft.doc_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_tx_err)?;
+
+                let latest_u64 = match &latest_row {
+                    Some((row_version, _)) => {
+                        if *row_version < 1 {
+                            return Err(TxAttemptError::Fatal(StoreError::from(
+                                CoreError::InvalidVersion(0),
+                            )));
+                        }
+                        *row_version as u64
+                    }
+                    None => 0,
+                };
+
+                if let Some(expected) = draft.expected_version {
+                    if latest_u64 != expected {
+                        return Err(TxAttemptError::Fatal(StoreError::VersionConflict {
+                            scope_id: draft.scope_id.clone(),
+                            doc_id: draft.doc_id.clone(),
+                            expected,
+                            actual: latest_u64,
+                        }));
+                    }
+                }
+
+                if draft.skip_if_unchanged {
+                    if let Some((_, raw)) = latest_row {
+                        let existing: Manifest = serde_json::from_str(&raw)?;
+                        existing.validate_structure()?;
+                        existing.validate_identity(
+                            &draft.scope_id,
+                            &draft.doc_id,
+                            Some(latest_u64),
+                        )?;
+                        if existing.hash_alg == draft.hash_alg
+                            && existing.total_bytes == draft.total_bytes
+                            && existing.content_hash == draft.content_hash
+                        {
+                            return Ok(AppendResult {
+                                manifest: existing,
+                                unchanged: true,
+                            });
+                        }
+                    }
+                }
+
+                let version = latest_u64 + 1;
+                let parent_version = if latest_u64 == 0 {
+                    None
+                } else {
+                    Some(latest_u64)
+                };
+
+                let manifest = Manifest {
+                    schema: SCHEMA_VERSION,
+                    hash_alg: draft.hash_alg,
+                    scope_id: draft.scope_id.clone(),
+                    doc_id: draft.doc_id.clone(),
+                    version,
+                    parent_version,
+                    restored_from: draft.restored_from,
+                    created_at: draft.created_at.clone(),
+                    author: draft.author.clone(),
+                    message: draft.message.clone(),
+                    total_bytes: draft.total_bytes,
+                    content_hash: draft.content_hash.clone(),
+                    entries: draft.entries.clone(),
+                };
+                manifest.validate_structure()?;
+
+                let json = serde_json::to_string(&manifest)?;
+                tx.execute(
+                    "INSERT INTO manifests \
+                     (scope_id, doc_id, version, parent_version, restored_from, created_at, \
+                      author, message, total_bytes, content_hash, manifest_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        &manifest.scope_id,
+                        &manifest.doc_id,
+                        manifest.version as i64,
+                        manifest.parent_version.map(|v| v as i64),
+                        manifest.restored_from.map(|v| v as i64),
+                        &manifest.created_at,
+                        &manifest.author,
+                        &manifest.message,
+                        manifest.total_bytes as i64,
+                        manifest.content_hash.as_str(),
+                        &json,
+                    ],
                 )
-                .optional()
-                .map_err(sqlite_err)?;
+                .map_err(map_sqlite_tx_err)?;
 
-            let latest_u64 = match &latest_row {
-                Some((row_version, _)) => {
-                    if *row_version < 1 {
-                        return Err(StoreError::from(CoreError::InvalidVersion(0)));
-                    }
-                    *row_version as u64
-                }
-                None => 0,
-            };
-
-            if let Some(expected) = draft.expected_version {
-                if latest_u64 != expected {
-                    return Err(StoreError::VersionConflict {
-                        scope_id: draft.scope_id,
-                        doc_id: draft.doc_id,
-                        expected,
-                        actual: latest_u64,
-                    });
-                }
-            }
-
-            if draft.skip_if_unchanged {
-                if let Some((_, raw)) = latest_row {
-                    let existing: Manifest = serde_json::from_str(&raw)?;
-                    existing.validate_structure()?;
-                    existing.validate_identity(&draft.scope_id, &draft.doc_id, Some(latest_u64))?;
-                    if existing.hash_alg == draft.hash_alg
-                        && existing.total_bytes == draft.total_bytes
-                        && existing.content_hash == draft.content_hash
-                    {
-                        return Ok(AppendResult {
-                            manifest: existing,
-                            unchanged: true,
-                        });
-                    }
-                }
-            }
-
-            let version = latest_u64 + 1;
-            let parent_version = if latest_u64 == 0 {
-                None
-            } else {
-                Some(latest_u64)
-            };
-
-            let manifest = Manifest {
-                schema: SCHEMA_VERSION,
-                hash_alg: draft.hash_alg,
-                scope_id: draft.scope_id,
-                doc_id: draft.doc_id,
-                version,
-                parent_version,
-                restored_from: draft.restored_from,
-                created_at: draft.created_at,
-                author: draft.author,
-                message: draft.message,
-                total_bytes: draft.total_bytes,
-                content_hash: draft.content_hash,
-                entries: draft.entries,
-            };
-            manifest.validate_structure()?;
-
-            let json = serde_json::to_string(&manifest)?;
-            tx.execute(
-                "INSERT INTO manifests \
-                 (scope_id, doc_id, version, parent_version, restored_from, created_at, \
-                  author, message, total_bytes, content_hash, manifest_json) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    &manifest.scope_id,
-                    &manifest.doc_id,
-                    manifest.version as i64,
-                    manifest.parent_version.map(|v| v as i64),
-                    manifest.restored_from.map(|v| v as i64),
-                    &manifest.created_at,
-                    &manifest.author,
-                    &manifest.message,
-                    manifest.total_bytes as i64,
-                    manifest.content_hash.as_str(),
-                    &json,
-                ],
-            )
-            .map_err(sqlite_err)?;
-
-            tx.commit().map_err(sqlite_err)?;
-            Ok(AppendResult {
-                manifest,
-                unchanged: false,
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok(AppendResult {
+                    manifest,
+                    unchanged: false,
+                })
             })
         })
         .await
@@ -393,15 +529,16 @@ impl ManifestStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let json: Option<String> = guard
-                .query_row(
-                    "SELECT manifest_json FROM manifests \
-                     WHERE scope_id = ?1 AND doc_id = ?2 AND version = ?3",
-                    params![&scope, &doc, version as i64],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
+            let json: Option<String> = retry_rusqlite(|| {
+                guard
+                    .query_row(
+                        "SELECT manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 AND version = ?3",
+                        params![&scope, &doc, version as i64],
+                        |row| row.get(0),
+                    )
+                    .optional()
+            })?;
             match json {
                 Some(raw) => {
                     let manifest: Manifest = serde_json::from_str(&raw)?;
@@ -431,16 +568,17 @@ impl ManifestStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let row: Option<(i64, String)> = guard
-                .query_row(
-                    "SELECT version, manifest_json FROM manifests \
-                     WHERE scope_id = ?1 AND doc_id = ?2 \
-                     ORDER BY version DESC LIMIT 1",
-                    params![&scope, &doc],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(sqlite_err)?;
+            let row: Option<(i64, String)> = retry_rusqlite(|| {
+                guard
+                    .query_row(
+                        "SELECT version, manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 \
+                         ORDER BY version DESC LIMIT 1",
+                        params![&scope, &doc],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+            })?;
             match row {
                 Some((row_version, raw)) => {
                     if row_version < 1 {
@@ -473,31 +611,35 @@ impl ManifestStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let mut stmt = guard
-                .prepare(
-                    "SELECT version, manifest_json FROM manifests \
-                     WHERE scope_id = ?1 AND doc_id = ?2 \
-                     ORDER BY version ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![&scope, &doc], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(sqlite_err)?;
+            retry_tx(|| {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT version, manifest_json FROM manifests \
+                         WHERE scope_id = ?1 AND doc_id = ?2 \
+                         ORDER BY version ASC",
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                let rows = stmt
+                    .query_map(params![&scope, &doc], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(map_sqlite_tx_err)?;
 
-            let mut summaries = Vec::new();
-            for row in rows {
-                let (row_version, raw) = row.map_err(sqlite_err)?;
-                if row_version < 1 {
-                    return Err(StoreError::from(CoreError::InvalidVersion(0)));
+                let mut summaries = Vec::new();
+                for row in rows {
+                    let (row_version, raw) = row.map_err(map_sqlite_tx_err)?;
+                    if row_version < 1 {
+                        return Err(TxAttemptError::Fatal(StoreError::from(
+                            CoreError::InvalidVersion(0),
+                        )));
+                    }
+                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
+                    summaries.push(manifest.summary());
                 }
-                let manifest: Manifest = serde_json::from_str(&raw)?;
-                manifest.validate_structure()?;
-                manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
-                summaries.push(manifest.summary());
-            }
-            Ok(summaries)
+                Ok(summaries)
+            })
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?

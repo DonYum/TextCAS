@@ -814,3 +814,257 @@ fn interop_vectors_round_trip_under_default_reader_settings() {
 fn postgres_cli_workflow() {
     exercise_cli_workflow("postgres", &std::env::var("TEXTCAS_TEST_PG").unwrap());
 }
+
+#[test]
+fn cli_skip_if_unchanged_rejects_corrupted_and_missing_chunks_on_sqlite_and_fs() {
+    let original = "a".repeat(300);
+
+    // --- SQLite ---
+    for delete_chunk in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("skip-sec.db");
+        let db_str = db.to_str().unwrap();
+
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+        ]);
+        assert!(out.status.success());
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            if delete_chunk {
+                conn.execute("DELETE FROM chunks WHERE scope_id = 's1'", [])
+                    .unwrap();
+            } else {
+                conn.execute(
+                    "UPDATE chunks SET data = ?1 WHERE scope_id = 's1'",
+                    rusqlite::params!["b".repeat(300).into_bytes()],
+                )
+                .unwrap();
+            }
+        }
+
+        // Stale expected-version 0 must STILL return exit code 3 (conflict precedence).
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+            "--expected-version", "0", "--skip-if-unchanged",
+        ]);
+        assert_eq!(out.status.code(), Some(3));
+
+        // Matching expected-version 1 + --skip-if-unchanged must FAIL (exit 1, not unchanged=true).
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+            "--expected-version", "1", "--skip-if-unchanged",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+
+        let list_out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "list", "recover",
+        ]);
+        assert!(list_out.status.success());
+        let list: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+
+    // --- FS ---
+    for delete_chunk in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("fs-skip-sec");
+        let root_str = root.to_str().unwrap();
+
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+        ]);
+        assert!(out.status.success());
+        let saved: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let chunk_hash = saved["manifest"]["entries"][0]["hash"].as_str().unwrap();
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "s1");
+        let chunk_path = root
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("chunks")
+            .join(&chunk_hash[0..2])
+            .join(chunk_hash);
+        if delete_chunk {
+            std::fs::remove_file(&chunk_path).unwrap();
+        } else {
+            std::fs::write(&chunk_path, "b".repeat(300)).unwrap();
+        }
+
+        // Stale expected-version 0 must STILL return exit code 3 (conflict precedence).
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+            "--expected-version", "0", "--skip-if-unchanged",
+        ]);
+        assert_eq!(out.status.code(), Some(3));
+
+        // Matching expected-version 1 + --skip-if-unchanged must FAIL (exit 1, not unchanged=true).
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "save", "recover", "--text", &original,
+            "--expected-version", "1", "--skip-if-unchanged",
+        ]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+
+        let list_out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "list", "recover",
+        ]);
+        assert!(list_out.status.success());
+        let list: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn cli_sqlite_cold_start_concurrent_processes() {
+    use std::sync::{Arc, Barrier};
+
+    // 10 rounds x 6 simultaneous OS processes targeting a brand-new, non-existent SQLite DB file.
+    let mut total_ok = 0usize;
+    let mut total_conflict = 0usize;
+
+    for round in 0..10 {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join(format!("cold-{}.db", round));
+        let db_str = db.to_str().unwrap().to_string();
+        let barrier = Arc::new(Barrier::new(6));
+
+        let mut threads = Vec::new();
+        for i in 0..6 {
+            let db_arg = db_str.clone();
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let text = format!("# Round {} Proc {}\n\n{}\n", round, i, "x".repeat(300));
+                b.wait();
+                run_cli(&[
+                    "--backend",
+                    "sqlite",
+                    "--store",
+                    &db_arg,
+                    "--scope",
+                    "cold-scope",
+                    "--json",
+                    "save",
+                    "doc",
+                    "--text",
+                    &text,
+                    "--expected-version",
+                    "0",
+                ])
+            }));
+        }
+
+        let mut round_ok = 0usize;
+        let mut round_conflict = 0usize;
+        for t in threads {
+            let out = t.join().unwrap();
+            match out.status.code() {
+                Some(0) => {
+                    let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert_eq!(j["manifest"]["version"], 1);
+                    assert_eq!(j["unchanged"], false);
+                    round_ok += 1;
+                }
+                Some(3) => {
+                    let j: Value = serde_json::from_slice(&out.stderr).unwrap();
+                    assert_eq!(j["error"], "version_conflict");
+                    assert_eq!(j["expected"], 0);
+                    assert_eq!(j["actual"], 1);
+                    round_conflict += 1;
+                }
+                other => panic!(
+                    "round {} unexpected exit {:?}: stdout='{}' stderr='{}'",
+                    round,
+                    other,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            }
+        }
+        assert_eq!(round_ok, 1, "round {} expected 1 winner", round);
+        assert_eq!(round_conflict, 5, "round {} expected 5 conflicts", round);
+        total_ok += round_ok;
+        total_conflict += round_conflict;
+    }
+
+    assert_eq!(total_ok, 10);
+    assert_eq!(total_conflict, 50);
+
+    // Also verify cold-start concurrent `--skip-if-unchanged` across 6 processes on a fresh DB.
+    for round in 0..5 {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join(format!("cold-dedup-{}.db", round));
+        let db_str = db.to_str().unwrap().to_string();
+        let shared_text = format!("# Cold Dedup {}\n\n{}\n", round, "y".repeat(300));
+        let barrier = Arc::new(Barrier::new(6));
+
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let db_arg = db_str.clone();
+            let text = shared_text.clone();
+            let b = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                run_cli(&[
+                    "--backend",
+                    "sqlite",
+                    "--store",
+                    &db_arg,
+                    "--scope",
+                    "cold-scope",
+                    "--json",
+                    "save",
+                    "dedup-doc",
+                    "--text",
+                    &text,
+                    "--skip-if-unchanged",
+                ])
+            }));
+        }
+
+        let mut created = 0usize;
+        let mut skipped = 0usize;
+        for t in threads {
+            let out = t.join().unwrap();
+            assert!(
+                out.status.success(),
+                "round {} stderr: {}",
+                round,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let j: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(j["manifest"]["version"], 1);
+            if j["unchanged"] == true {
+                skipped += 1;
+            } else {
+                created += 1;
+            }
+        }
+        assert_eq!(created, 1);
+        assert_eq!(skipped, 5);
+
+        let list_out = run_cli(&[
+            "--backend",
+            "sqlite",
+            "--store",
+            &db_str,
+            "--scope",
+            "cold-scope",
+            "--json",
+            "list",
+            "dedup-doc",
+        ]);
+        assert!(list_out.status.success());
+        let list: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+}
