@@ -6,7 +6,33 @@ use clap::{Parser, Subcommand, ValueEnum};
 use textcas_core::{
     format_unified_diff, ChunkConfig, ChunkStrategy, HashAlg, DEFAULT_INLINE_THRESHOLD,
 };
-use textcas_store::{ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore, TextCas};
+use textcas_store::{
+    ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore, StoreError, TextCas,
+};
+
+const EXIT_CODE_FAILURE: u8 = 1;
+// Exit code 2 is reserved by clap for CLI usage / argument parsing errors.
+const EXIT_CODE_VERSION_CONFLICT: u8 = 3;
+
+enum CliError {
+    Store(StoreError),
+    Message(String),
+}
+
+impl From<StoreError> for CliError {
+    fn from(err: StoreError) -> Self {
+        CliError::Store(err)
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Store(e) => write!(f, "{}", e),
+            CliError::Message(m) => f.write_str(m),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum BackendKind {
@@ -63,6 +89,12 @@ enum Command {
         /// Optional change message
         #[arg(long, short = 'm')]
         message: Option<String>,
+        /// Require the current latest version to equal N (use 0 to require new document creation)
+        #[arg(long)]
+        expected_version: Option<u64>,
+        /// Skip creating a new version when the latest version already has identical content
+        #[arg(long, default_value_t = false)]
+        skip_if_unchanged: bool,
     },
     /// Retrieve and reconstruct a document version (defaults to latest)
     Get {
@@ -87,6 +119,9 @@ enum Command {
         author: Option<String>,
         #[arg(long, short = 'm')]
         message: Option<String>,
+        /// Require the current latest version to equal N before appending the restored version
+        #[arg(long)]
+        expected_version: Option<u64>,
     },
     /// Verify cryptographic & structural integrity of one version (or all versions)
     Verify {
@@ -123,27 +158,69 @@ async fn main() -> ExitCode {
                 let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
                 dispatch(&cas, &cli).await
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(CliError::Store(e)),
         },
         BackendKind::Fs => match FsStore::open(&store_path) {
             Ok(store) => {
                 let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
                 dispatch(&cas, &cli).await
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(CliError::Store(e)),
         },
     };
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {}", err);
-            ExitCode::FAILURE
+            let msg = err.to_string();
+            match err {
+                CliError::Store(StoreError::VersionConflict {
+                    scope_id,
+                    doc_id,
+                    expected,
+                    actual,
+                }) => {
+                    if cli.json {
+                        let payload = serde_json::json!({
+                            "error": "version_conflict",
+                            "code": EXIT_CODE_VERSION_CONFLICT,
+                            "scope_id": scope_id,
+                            "doc_id": doc_id,
+                            "expected": expected,
+                            "actual": actual,
+                            "message": msg,
+                        });
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or(msg)
+                        );
+                    } else {
+                        eprintln!("error: {}", msg);
+                    }
+                    ExitCode::from(EXIT_CODE_VERSION_CONFLICT)
+                }
+                _ => {
+                    if cli.json {
+                        let payload = serde_json::json!({
+                            "error": "error",
+                            "code": EXIT_CODE_FAILURE,
+                            "message": msg,
+                        });
+                        eprintln!(
+                            "{}",
+                            serde_json::to_string_pretty(&payload).unwrap_or(msg)
+                        );
+                    } else {
+                        eprintln!("error: {}", msg);
+                    }
+                    ExitCode::from(EXIT_CODE_FAILURE)
+                }
+            }
         }
     }
 }
 
-async fn dispatch<M, C>(cas: &TextCas<M, C>, cli: &Cli) -> Result<(), String>
+async fn dispatch<M, C>(cas: &TextCas<M, C>, cli: &Cli) -> Result<(), CliError>
 where
     M: ManifestStore,
     C: ChunkStore,
@@ -155,8 +232,10 @@ where
             text,
             author,
             message,
+            expected_version,
+            skip_if_unchanged,
         } => {
-            let input = read_input_text(file.as_ref(), text.as_ref())?;
+            let input = read_input_text(file.as_ref(), text.as_ref()).map_err(CliError::Message)?;
             let res = cas
                 .save_version(
                     &cli.scope,
@@ -166,15 +245,27 @@ where
                         author: author.clone(),
                         message: message.clone(),
                         created_at: None,
+                        expected_version: *expected_version,
+                        skip_if_unchanged: *skip_if_unchanged,
                     },
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
 
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| CliError::Message(e.to_string()))?
+                );
+            } else if res.unchanged {
+                println!(
+                    "unchanged {}/{} v{} ({} bytes, {} entries, content_hash={})",
+                    res.manifest.scope_id,
+                    res.manifest.doc_id,
+                    res.manifest.version,
+                    res.manifest.total_bytes,
+                    res.manifest.entries.len(),
+                    &res.manifest.content_hash.as_str()[..12]
                 );
             } else {
                 println!(
@@ -192,30 +283,28 @@ where
         }
         Command::Get { doc_id, version } => {
             let res = match version {
-                Some(v) => cas.get_version(&cli.scope, doc_id, *v).await,
-                None => cas.get_latest(&cli.scope, doc_id).await,
-            }
-            .map_err(|e| e.to_string())?;
+                Some(v) => cas.get_version(&cli.scope, doc_id, *v).await?,
+                None => cas.get_latest(&cli.scope, doc_id).await?,
+            };
 
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&res)
+                        .map_err(|e| CliError::Message(e.to_string()))?
                 );
             } else {
                 print!("{}", res.text);
             }
         }
         Command::List { doc_id } => {
-            let summaries = cas
-                .list_versions(&cli.scope, doc_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            let summaries = cas.list_versions(&cli.scope, doc_id).await?;
 
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&summaries).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&summaries)
+                        .map_err(|e| CliError::Message(e.to_string()))?
                 );
             } else if summaries.is_empty() {
                 println!("(no versions for {}/{})", cli.scope, doc_id);
@@ -254,13 +343,13 @@ where
         } => {
             let diff = cas
                 .diff(&cli.scope, doc_id, *old_version, *new_version)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
 
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&diff).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&diff)
+                        .map_err(|e| CliError::Message(e.to_string()))?
                 );
             } else {
                 print!("{}", format_unified_diff(&diff));
@@ -271,6 +360,7 @@ where
             target_version,
             author,
             message,
+            expected_version,
         } => {
             let manifest = cas
                 .restore(
@@ -281,15 +371,17 @@ where
                         author: author.clone(),
                         message: message.clone(),
                         created_at: None,
+                        expected_version: *expected_version,
+                        skip_if_unchanged: false,
                     },
                 )
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
 
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&manifest)
+                        .map_err(|e| CliError::Message(e.to_string()))?
                 );
             } else {
                 println!(
@@ -307,26 +399,18 @@ where
             let mut reports = Vec::new();
             match version {
                 Some(v) => {
-                    reports.push(
-                        cas.verify(&cli.scope, doc_id, *v)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    );
+                    reports.push(cas.verify(&cli.scope, doc_id, *v).await?);
                 }
                 None => {
-                    let versions = cas
-                        .list_versions(&cli.scope, doc_id)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let versions = cas.list_versions(&cli.scope, doc_id).await?;
                     if versions.is_empty() {
-                        return Err(format!("document not found: {}/{}", cli.scope, doc_id));
+                        return Err(CliError::Store(StoreError::DocumentNotFound {
+                            scope_id: cli.scope.clone(),
+                            doc_id: doc_id.clone(),
+                        }));
                     }
                     for summary in versions {
-                        reports.push(
-                            cas.verify(&cli.scope, doc_id, summary.version)
-                                .await
-                                .map_err(|e| e.to_string())?,
-                        );
+                        reports.push(cas.verify(&cli.scope, doc_id, summary.version).await?);
                     }
                 }
             }
@@ -334,7 +418,8 @@ where
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&reports)
+                        .map_err(|e| CliError::Message(e.to_string()))?
                 );
             } else {
                 for r in reports {
@@ -353,24 +438,26 @@ where
         }
         Command::Inspect { doc_id, version } => {
             let manifest = match version {
-                Some(v) => cas.get_manifest(&cli.scope, doc_id, *v).await,
+                Some(v) => cas.get_manifest(&cli.scope, doc_id, *v).await?,
                 None => {
-                    let list = cas
-                        .list_versions(&cli.scope, doc_id)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let list = cas.list_versions(&cli.scope, doc_id).await?;
                     let latest = list
                         .last()
-                        .ok_or_else(|| format!("document not found: {}/{}", cli.scope, doc_id))?
+                        .ok_or_else(|| {
+                            CliError::Store(StoreError::DocumentNotFound {
+                                scope_id: cli.scope.clone(),
+                                doc_id: doc_id.clone(),
+                            })
+                        })?
                         .version;
-                    cas.get_manifest(&cli.scope, doc_id, latest).await
+                    cas.get_manifest(&cli.scope, doc_id, latest).await?
                 }
-            }
-            .map_err(|e| e.to_string())?;
+            };
 
             println!(
                 "{}",
-                serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&manifest)
+                    .map_err(|e| CliError::Message(e.to_string()))?
             );
         }
     }

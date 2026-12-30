@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use textcas_core::{
-    ChunkHash, ChunkPayload, HashAlg, Manifest, ManifestEntry, VersionSummary,
+    verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest, ManifestEntry, VersionSummary,
 };
 
 use crate::error::StoreError;
@@ -23,10 +23,36 @@ impl ChunkKey {
     }
 }
 
+/// Validate every chunk payload against SHA-256 and UTF-8 integrity rules, then deduplicate
+/// by `hash` and sort in ascending lexicographical `hash` order.
+///
+/// Using a deterministic ascending write order prevents cross-document AB-BA unique-key
+/// deadlocks on `(scope_id, hash)` in relational backends while keeping manifest entry order
+/// untouched.
+pub fn normalize_chunks_for_write(chunks: &[ChunkPayload]) -> Result<Vec<ChunkPayload>, StoreError> {
+    let mut unique: BTreeMap<ChunkHash, Vec<u8>> = BTreeMap::new();
+    for chunk in chunks {
+        let _ = verify_chunk(
+            HashAlg::Sha256,
+            &chunk.hash,
+            chunk.bytes.len() as u64,
+            &chunk.bytes,
+        )?;
+        unique
+            .entry(chunk.hash.clone())
+            .or_insert_with(|| chunk.bytes.clone());
+    }
+    Ok(unique
+        .into_iter()
+        .map(|(hash, bytes)| ChunkPayload { hash, bytes })
+        .collect())
+}
+
 /// Unversioned manifest draft handed to [`ManifestStore::append_manifest`].
 ///
 /// The store atomically allocates the next monotonic `version` (`latest + 1`) and fills
-/// `parent_version = if latest == 0 { None } else { Some(latest) }` unless explicitly set.
+/// `parent_version = if latest == 0 { None } else { Some(latest) }` unless `skip_if_unchanged`
+/// matches the existing latest manifest.
 #[derive(Debug, Clone)]
 pub struct ManifestDraft {
     pub hash_alg: HashAlg,
@@ -39,6 +65,19 @@ pub struct ManifestDraft {
     pub total_bytes: u64,
     pub content_hash: ChunkHash,
     pub entries: Vec<ManifestEntry>,
+    /// Optional optimistic concurrency precondition (`Some(0)` expects document not to exist yet).
+    pub expected_version: Option<u64>,
+    /// When `true`, return the existing latest manifest with `unchanged = true` if its content
+    /// matches (`hash_alg`, `total_bytes`, `content_hash`) instead of appending a new version.
+    pub skip_if_unchanged: bool,
+}
+
+/// Outcome of [`ManifestStore::append_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendResult {
+    pub manifest: Manifest,
+    /// `true` when `skip_if_unchanged` matched the latest version and no new version was appended.
+    pub unchanged: bool,
 }
 
 /// Storage abstraction for immutable, tenant-scoped content-addressed chunks.
@@ -46,7 +85,9 @@ pub struct ManifestDraft {
 /// Every operation requires `scope_id` so no backend exposes bare-hash global lookups.
 #[async_trait]
 pub trait ChunkStore: Send + Sync {
-    /// Idempotently store chunks under `scope_id`. Returns the count of newly inserted chunks.
+    /// Idempotently store chunks under `scope_id`. Implementations MUST deduplicate and write
+    /// chunks in ascending `hash` order after verifying every input chunk. Returns the count of
+    /// newly inserted chunks.
     async fn put_chunks(
         &self,
         scope_id: &str,
@@ -67,8 +108,10 @@ pub trait ChunkStore: Send + Sync {
 /// Storage abstraction for append-only version manifests.
 #[async_trait]
 pub trait ManifestStore: Send + Sync {
-    /// Atomically append a new linear version (`latest + 1`) for `(scope_id, doc_id)`.
-    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError>;
+    /// Atomically validate `expected_version` (if set), optionally skip unchanged content
+    /// (`skip_if_unchanged`), and append a new linear version (`latest + 1`) for
+    /// `(scope_id, doc_id)`.
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<AppendResult, StoreError>;
 
     /// Fetch a specific version manifest.
     async fn get_manifest(

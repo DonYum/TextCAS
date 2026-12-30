@@ -12,7 +12,9 @@ use textcas_core::{
 };
 
 use crate::error::StoreError;
-use crate::traits::{ChunkStore, ManifestDraft, ManifestStore};
+use crate::traits::{
+    normalize_chunks_for_write, AppendResult, ChunkStore, ManifestDraft, ManifestStore,
+};
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -136,13 +138,9 @@ impl ChunkStore for FsStore {
         let payloads = chunks.to_vec();
 
         tokio::task::spawn_blocking(move || {
-            for chunk in &payloads {
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
-                    &chunk.bytes,
-                )?;
+            let payloads = normalize_chunks_for_write(&payloads)?;
+            if payloads.is_empty() {
+                return Ok(0);
             }
 
             // First pass: verify any pre-existing chunks on disk before writing new ones.
@@ -226,7 +224,7 @@ impl ChunkStore for FsStore {
 
 #[async_trait]
 impl ManifestStore for FsStore {
-    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError> {
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<AppendResult, StoreError> {
         validate_identifier("scope_id", &draft.scope_id)?;
         validate_identifier("doc_id", &draft.doc_id)?;
 
@@ -238,12 +236,97 @@ impl ManifestStore for FsStore {
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
 
             let doc_dir = this.doc_dir(&draft.scope_id, &draft.doc_id);
-            fs::create_dir_all(&doc_dir)?;
 
-            // Retry a few times in case another OS process appended concurrently.
+            let check_unchanged = |latest: u64| -> Result<Option<Manifest>, StoreError> {
+                if !draft.skip_if_unchanged || latest == 0 {
+                    return Ok(None);
+                }
+                let latest_path = this.manifest_path(&draft.scope_id, &draft.doc_id, latest);
+                let bytes = fs::read(&latest_path)?;
+                let existing: Manifest = serde_json::from_slice(&bytes)?;
+                existing.validate_structure()?;
+                existing.validate_identity(&draft.scope_id, &draft.doc_id, Some(latest))?;
+                if existing.hash_alg == draft.hash_alg
+                    && existing.total_bytes == draft.total_bytes
+                    && existing.content_hash == draft.content_hash
+                {
+                    Ok(Some(existing))
+                } else {
+                    Ok(None)
+                }
+            };
+
+            if let Some(expected) = draft.expected_version {
+                let versions = scan_doc_versions(&doc_dir)?;
+                let latest = versions.last().copied().unwrap_or(0);
+                if latest != expected {
+                    return Err(StoreError::VersionConflict {
+                        scope_id: draft.scope_id,
+                        doc_id: draft.doc_id,
+                        expected,
+                        actual: latest,
+                    });
+                }
+
+                if let Some(existing) = check_unchanged(latest)? {
+                    return Ok(AppendResult {
+                        manifest: existing,
+                        unchanged: true,
+                    });
+                }
+
+                let version = latest + 1;
+                let parent_version = if latest == 0 { None } else { Some(latest) };
+                let manifest = Manifest {
+                    schema: SCHEMA_VERSION,
+                    hash_alg: draft.hash_alg,
+                    scope_id: draft.scope_id.clone(),
+                    doc_id: draft.doc_id.clone(),
+                    version,
+                    parent_version,
+                    restored_from: draft.restored_from,
+                    created_at: draft.created_at,
+                    author: draft.author,
+                    message: draft.message,
+                    total_bytes: draft.total_bytes,
+                    content_hash: draft.content_hash,
+                    entries: draft.entries,
+                };
+                manifest.validate_structure()?;
+
+                fs::create_dir_all(&doc_dir)?;
+                let payload = serde_json::to_vec_pretty(&manifest)?;
+                let target = this.manifest_path(&manifest.scope_id, &manifest.doc_id, version);
+                if atomic_create_immutable(&target, &payload)? {
+                    return Ok(AppendResult {
+                        manifest,
+                        unchanged: false,
+                    });
+                }
+
+                // Another OS process concurrently created `version` — surface conflict without retry.
+                let refreshed = scan_doc_versions(&doc_dir)?;
+                let actual = refreshed.last().copied().unwrap_or(version);
+                return Err(StoreError::VersionConflict {
+                    scope_id: draft.scope_id,
+                    doc_id: draft.doc_id,
+                    expected,
+                    actual,
+                });
+            }
+
+            // Unconditional append: retry a few times in case another OS process appended concurrently.
             for _ in 0..16 {
                 let versions = scan_doc_versions(&doc_dir)?;
                 let latest = versions.last().copied().unwrap_or(0);
+
+                if let Some(existing) = check_unchanged(latest)? {
+                    return Ok(AppendResult {
+                        manifest: existing,
+                        unchanged: true,
+                    });
+                }
+
                 let version = latest + 1;
                 let parent_version = if latest == 0 { None } else { Some(latest) };
 
@@ -264,10 +347,14 @@ impl ManifestStore for FsStore {
                 };
                 manifest.validate_structure()?;
 
+                fs::create_dir_all(&doc_dir)?;
                 let payload = serde_json::to_vec_pretty(&manifest)?;
                 let target = this.manifest_path(&draft.scope_id, &draft.doc_id, version);
                 if atomic_create_immutable(&target, &payload)? {
-                    return Ok(manifest);
+                    return Ok(AppendResult {
+                        manifest,
+                        unchanged: false,
+                    });
                 }
             }
 

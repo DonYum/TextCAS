@@ -8,7 +8,9 @@ use textcas_core::{
 };
 
 use crate::error::StoreError;
-use crate::traits::{ChunkKey, ChunkStore, ManifestDraft, ManifestStore};
+use crate::traits::{
+    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ManifestDraft, ManifestStore,
+};
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -36,13 +38,9 @@ impl ChunkStore for InMemoryStore {
         chunks: &[ChunkPayload],
     ) -> Result<usize, StoreError> {
         validate_identifier("scope_id", scope_id)?;
-        for chunk in chunks {
-            let _ = verify_chunk(
-                HashAlg::Sha256,
-                &chunk.hash,
-                chunk.bytes.len() as u64,
-                &chunk.bytes,
-            )?;
+        let normalized = normalize_chunks_for_write(chunks)?;
+        if normalized.is_empty() {
+            return Ok(0);
         }
 
         let mut guard = self
@@ -51,7 +49,7 @@ impl ChunkStore for InMemoryStore {
             .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
 
         // Verify all existing chunks before mutating so corrupted records fail atomically.
-        for chunk in chunks {
+        for chunk in &normalized {
             let key = ChunkKey::new(scope_id, chunk.hash.clone());
             if let Some(existing) = guard.chunks.get(&key) {
                 let _ = verify_chunk(
@@ -64,7 +62,7 @@ impl ChunkStore for InMemoryStore {
         }
 
         let mut inserted = 0usize;
-        for chunk in chunks {
+        for chunk in &normalized {
             let key = ChunkKey::new(scope_id, chunk.hash.clone());
             if let std::collections::hash_map::Entry::Vacant(e) = guard.chunks.entry(key) {
                 e.insert(chunk.bytes.clone());
@@ -108,7 +106,7 @@ impl ChunkStore for InMemoryStore {
 
 #[async_trait]
 impl ManifestStore for InMemoryStore {
-    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError> {
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<AppendResult, StoreError> {
         validate_identifier("scope_id", &draft.scope_id)?;
         validate_identifier("doc_id", &draft.doc_id)?;
 
@@ -117,12 +115,37 @@ impl ManifestStore for InMemoryStore {
             .write()
             .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
 
-        let list = guard
-            .manifests
-            .entry((draft.scope_id.clone(), draft.doc_id.clone()))
-            .or_default();
+        let key = (draft.scope_id.clone(), draft.doc_id.clone());
+        let latest_manifest = guard.manifests.get(&key).and_then(|list| list.last());
+        let latest = latest_manifest.map(|m| m.version).unwrap_or(0);
 
-        let latest = list.last().map(|m| m.version).unwrap_or(0);
+        if let Some(expected) = draft.expected_version {
+            if latest != expected {
+                return Err(StoreError::VersionConflict {
+                    scope_id: draft.scope_id,
+                    doc_id: draft.doc_id,
+                    expected,
+                    actual: latest,
+                });
+            }
+        }
+
+        if draft.skip_if_unchanged {
+            if let Some(existing) = latest_manifest {
+                existing.validate_structure()?;
+                existing.validate_identity(&draft.scope_id, &draft.doc_id, Some(latest))?;
+                if existing.hash_alg == draft.hash_alg
+                    && existing.total_bytes == draft.total_bytes
+                    && existing.content_hash == draft.content_hash
+                {
+                    return Ok(AppendResult {
+                        manifest: existing.clone(),
+                        unchanged: true,
+                    });
+                }
+            }
+        }
+
         let version = latest + 1;
         let parent_version = if latest == 0 { None } else { Some(latest) };
 
@@ -142,8 +165,11 @@ impl ManifestStore for InMemoryStore {
             entries: draft.entries,
         };
         manifest.validate_structure()?;
-        list.push(manifest.clone());
-        Ok(manifest)
+        guard.manifests.entry(key).or_default().push(manifest.clone());
+        Ok(AppendResult {
+            manifest,
+            unchanged: false,
+        })
     }
 
     async fn get_manifest(

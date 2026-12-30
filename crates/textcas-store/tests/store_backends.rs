@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use textcas_core::{ChunkHash, ChunkPayload, ManifestEntry};
+use textcas_core::{hash_bytes, ChunkHash, ChunkPayload, HashAlg, ManifestEntry};
 use textcas_store::{
-    ChunkStore, FsStore, InMemoryStore, ManifestStore, SaveOptions, SqliteStore, StoreError,
-    TextCas,
+    ChunkStore, FsStore, InMemoryStore, ManifestDraft, ManifestStore, SaveOptions, SqliteStore,
+    StoreError, TextCas,
 };
 
 fn sample_v1() -> String {
@@ -28,7 +28,9 @@ fn sample_v2() -> String {
 struct CountingChunkStore<C> {
     inner: C,
     get_calls: Arc<AtomicUsize>,
+    put_calls: Arc<AtomicUsize>,
     requested_hashes: Arc<Mutex<Vec<ChunkHash>>>,
+    written_batches: Arc<Mutex<Vec<Vec<ChunkHash>>>>,
 }
 
 impl<C> CountingChunkStore<C> {
@@ -36,21 +38,33 @@ impl<C> CountingChunkStore<C> {
         Self {
             inner,
             get_calls: Arc::new(AtomicUsize::new(0)),
+            put_calls: Arc::new(AtomicUsize::new(0)),
             requested_hashes: Arc::new(Mutex::new(Vec::new())),
+            written_batches: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     fn reset(&self) {
         self.get_calls.store(0, Ordering::SeqCst);
+        self.put_calls.store(0, Ordering::SeqCst);
         self.requested_hashes.lock().unwrap().clear();
+        self.written_batches.lock().unwrap().clear();
     }
 
     fn calls(&self) -> usize {
         self.get_calls.load(Ordering::SeqCst)
     }
 
+    fn put_calls(&self) -> usize {
+        self.put_calls.load(Ordering::SeqCst)
+    }
+
     fn fetched_hashes(&self) -> Vec<ChunkHash> {
         self.requested_hashes.lock().unwrap().clone()
+    }
+
+    fn written_batches(&self) -> Vec<Vec<ChunkHash>> {
+        self.written_batches.lock().unwrap().clone()
     }
 }
 
@@ -61,6 +75,11 @@ impl<C: ChunkStore> ChunkStore for CountingChunkStore<C> {
         scope_id: &str,
         chunks: &[ChunkPayload],
     ) -> Result<usize, StoreError> {
+        self.put_calls.fetch_add(1, Ordering::SeqCst);
+        self.written_batches
+            .lock()
+            .unwrap()
+            .push(chunks.iter().map(|c| c.hash.clone()).collect());
         self.inner.put_chunks(scope_id, chunks).await
     }
 
@@ -105,7 +124,7 @@ where
             SaveOptions {
                 author: Some("alice".to_string()),
                 message: Some("initial".to_string()),
-                created_at: None,
+                ..SaveOptions::default()
             },
         )
         .await
@@ -115,6 +134,7 @@ where
     assert_eq!(r1.manifest.restored_from, None);
     assert_eq!(r1.chunks_written, 3);
     assert_eq!(r1.chunks_reused, 0);
+    assert!(!r1.unchanged);
 
     // 2. Save v2 (2 unchanged chunks reused, 1 new chunk written)
     let r2 = cas
@@ -125,7 +145,7 @@ where
             SaveOptions {
                 author: Some("bob".to_string()),
                 message: Some("update section 2".to_string()),
-                created_at: None,
+                ..SaveOptions::default()
             },
         )
         .await
@@ -135,6 +155,7 @@ where
     assert_eq!(r2.manifest.restored_from, None);
     assert_eq!(r2.chunks_written, 1);
     assert_eq!(r2.chunks_reused, 2);
+    assert!(!r2.unchanged);
 
     // 3. Reconstruct v1, v2, and latest
     assert_eq!(cas.get_version(scope_a, doc_id, 1).await.unwrap().text, v1_text);
@@ -158,8 +179,7 @@ where
             1,
             SaveOptions {
                 author: Some("alice".to_string()),
-                message: None,
-                created_at: None,
+                ..SaveOptions::default()
             },
         )
         .await
@@ -243,6 +263,525 @@ where
     }
     assigned.sort_unstable();
     assert_eq!(assigned, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+    // 10. Optimistic concurrency control (`expected_version`) hit & conflict rollback
+    let occ_doc = "occ-doc.md";
+    let occ_v1_text = format!("# OCC v1\n\n{}\n", "alpha-".repeat(60));
+    let occ_v2_text = format!("# OCC v2\n\n{}\n", "beta-".repeat(60));
+
+    // Expecting v1 on non-existent doc fails with actual=0 and writes zero chunks / versions.
+    counter.reset();
+    let err = cas
+        .save_version(
+            scope_a,
+            occ_doc,
+            &occ_v1_text,
+            SaveOptions {
+                expected_version: Some(1),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("expected_version=1 on missing doc must conflict");
+    match err {
+        StoreError::VersionConflict {
+            scope_id,
+            doc_id,
+            expected,
+            actual,
+        } => {
+            assert_eq!(scope_id, scope_a);
+            assert_eq!(doc_id, occ_doc);
+            assert_eq!(expected, 1);
+            assert_eq!(actual, 0);
+        }
+        other => panic!("expected VersionConflict, got {:?}", other),
+    }
+    assert!(cas.list_versions(scope_a, occ_doc).await.unwrap().is_empty());
+    assert_eq!(counter.put_calls(), 0);
+
+    // Expecting 0 creates v1.
+    let occ1 = cas
+        .save_version(
+            scope_a,
+            occ_doc,
+            &occ_v1_text,
+            SaveOptions {
+                expected_version: Some(0),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect("expected_version=0 creates v1");
+    assert_eq!(occ1.manifest.version, 1);
+    assert!(!occ1.unchanged);
+
+    // Re-saving with expected_version=0 conflicts (actual=1) and rolls back.
+    let err = cas
+        .save_version(
+            scope_a,
+            occ_doc,
+            &occ_v2_text,
+            SaveOptions {
+                expected_version: Some(0),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("expected_version=0 on existing doc must conflict");
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 0,
+            actual: 1,
+            ..
+        }
+    ));
+    assert_eq!(cas.list_versions(scope_a, occ_doc).await.unwrap().len(), 1);
+
+    // Matching expected_version=1 appends v2.
+    let occ2 = cas
+        .save_version(
+            scope_a,
+            occ_doc,
+            &occ_v2_text,
+            SaveOptions {
+                expected_version: Some(1),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect("expected_version=1 appends v2");
+    assert_eq!(occ2.manifest.version, 2);
+
+    // Restore with stale expected_version=1 conflicts (actual=2) without appending v3.
+    let err = cas
+        .restore(
+            scope_a,
+            occ_doc,
+            1,
+            SaveOptions {
+                expected_version: Some(1),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("restore with stale expected_version must conflict");
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 1,
+            actual: 2,
+            ..
+        }
+    ));
+    assert_eq!(cas.list_versions(scope_a, occ_doc).await.unwrap().len(), 2);
+
+    // Restore with matching expected_version=2 appends v3.
+    let occ3 = cas
+        .restore(
+            scope_a,
+            occ_doc,
+            1,
+            SaveOptions {
+                expected_version: Some(2),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect("restore with matching expected_version succeeds");
+    assert_eq!(occ3.version, 3);
+    assert_eq!(occ3.parent_version, Some(2));
+    assert_eq!(occ3.restored_from, Some(1));
+
+    // Direct ManifestStore::append_manifest enforces expected_version atomically too.
+    let stale_draft = ManifestDraft {
+        hash_alg: HashAlg::Sha256,
+        scope_id: scope_a.to_string(),
+        doc_id: occ_doc.to_string(),
+        restored_from: None,
+        created_at: "2026-12-30T10:00:00Z".to_string(),
+        author: None,
+        message: None,
+        total_bytes: occ1.manifest.total_bytes,
+        content_hash: occ1.manifest.content_hash.clone(),
+        entries: occ1.manifest.entries.clone(),
+        expected_version: Some(2),
+        skip_if_unchanged: false,
+    };
+    let err = store
+        .append_manifest(stale_draft)
+        .await
+        .expect_err("direct append_manifest with stale expected_version must conflict");
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 2,
+            actual: 3,
+            ..
+        }
+    ));
+    assert_eq!(cas.list_versions(scope_a, occ_doc).await.unwrap().len(), 3);
+
+    // Concurrent expected_version=0 race: exactly one writer wins v1, rest get VersionConflict.
+    let race_create_doc = "occ-race-create.md";
+    let mut race_handles = Vec::new();
+    for i in 0..8 {
+        let c = cas.clone();
+        race_handles.push(tokio::spawn(async move {
+            c.save_version(
+                scope_a,
+                race_create_doc,
+                &format!("# Creator {}\n\n{}\n", i, "c".repeat(300)),
+                SaveOptions {
+                    expected_version: Some(0),
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+        }));
+    }
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for h in race_handles {
+        match h.await.unwrap() {
+            Ok(res) => {
+                assert_eq!(res.manifest.version, 1);
+                winners += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 0,
+                actual: 1,
+                ..
+            }) => {
+                conflicts += 1;
+            }
+            Err(other) => panic!("unexpected error in create race: {:?}", other),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 7);
+    assert_eq!(
+        cas.list_versions(scope_a, race_create_doc).await.unwrap().len(),
+        1
+    );
+
+    // Concurrent expected_version=1 race (mix of save and restore): exactly one wins v2.
+    let mut update_handles = Vec::new();
+    for i in 0..8 {
+        let c = cas.clone();
+        update_handles.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                c.save_version(
+                    scope_a,
+                    race_create_doc,
+                    &format!("# Updater {}\n\n{}\n", i, "u".repeat(300)),
+                    SaveOptions {
+                        expected_version: Some(1),
+                        ..SaveOptions::default()
+                    },
+                )
+                .await
+                .map(|r| r.manifest.version)
+            } else {
+                c.restore(
+                    scope_a,
+                    race_create_doc,
+                    1,
+                    SaveOptions {
+                        expected_version: Some(1),
+                        ..SaveOptions::default()
+                    },
+                )
+                .await
+                .map(|m| m.version)
+            }
+        }));
+    }
+    let mut upd_winners = 0usize;
+    let mut upd_conflicts = 0usize;
+    for h in update_handles {
+        match h.await.unwrap() {
+            Ok(ver) => {
+                assert_eq!(ver, 2);
+                upd_winners += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 1,
+                actual: 2,
+                ..
+            }) => {
+                upd_conflicts += 1;
+            }
+            Err(other) => panic!("unexpected error in update race: {:?}", other),
+        }
+    }
+    assert_eq!(upd_winners, 1);
+    assert_eq!(upd_conflicts, 7);
+    assert_eq!(
+        cas.list_versions(scope_a, race_create_doc).await.unwrap().len(),
+        2
+    );
+
+    // 11. `skip_if_unchanged` hit, off, stale expected_version precedence, and concurrent dedup
+    let dedup_doc = "dedup-doc.md";
+    let dedup_text_a = format!("# Dedup A\n\n{}\n", "dedup-a-".repeat(50));
+    let dedup_text_b = format!("# Dedup B\n\n{}\n", "dedup-b-".repeat(50));
+
+    // First save with skip_if_unchanged=true creates v1 with unchanged=false.
+    let d1 = cas
+        .save_version(
+            scope_a,
+            dedup_doc,
+            &dedup_text_a,
+            SaveOptions {
+                skip_if_unchanged: true,
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1.manifest.version, 1);
+    assert!(!d1.unchanged);
+
+    // Saving identical content with skip_if_unchanged=true returns v1, unchanged=true, zero put_chunks.
+    counter.reset();
+    let d1_skip = cas
+        .save_version(
+            scope_a,
+            dedup_doc,
+            &dedup_text_a,
+            SaveOptions {
+                skip_if_unchanged: true,
+                expected_version: Some(1),
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(d1_skip.manifest.version, 1);
+    assert!(d1_skip.unchanged);
+    assert_eq!(d1_skip.chunks_written, 0);
+    assert_eq!(counter.put_calls(), 0);
+    assert_eq!(cas.list_versions(scope_a, dedup_doc).await.unwrap().len(), 1);
+
+    // Saving identical content with skip_if_unchanged=false (default) still creates v2.
+    let d2 = cas
+        .save_version(scope_a, dedup_doc, &dedup_text_a, SaveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(d2.manifest.version, 2);
+    assert!(!d2.unchanged);
+
+    // Stale expected_version MUST fail even when skip_if_unchanged=true and content matches latest.
+    let err = cas
+        .save_version(
+            scope_a,
+            dedup_doc,
+            &dedup_text_a,
+            SaveOptions {
+                expected_version: Some(1),
+                skip_if_unchanged: true,
+                ..SaveOptions::default()
+            },
+        )
+        .await
+        .expect_err("stale expected_version must win over skip_if_unchanged");
+    assert!(matches!(
+        err,
+        StoreError::VersionConflict {
+            expected: 1,
+            actual: 2,
+            ..
+        }
+    ));
+
+    // Concurrent identical saves with skip_if_unchanged=true produce only ONE new version (v3).
+    let mut dedup_handles = Vec::new();
+    for _ in 0..8 {
+        let c = cas.clone();
+        let body = dedup_text_b.clone();
+        dedup_handles.push(tokio::spawn(async move {
+            c.save_version(
+                scope_a,
+                dedup_doc,
+                &body,
+                SaveOptions {
+                    skip_if_unchanged: true,
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    let mut created_count = 0usize;
+    let mut skipped_count = 0usize;
+    for h in dedup_handles {
+        let res = h.await.unwrap();
+        assert_eq!(res.manifest.version, 3);
+        if res.unchanged {
+            skipped_count += 1;
+        } else {
+            created_count += 1;
+        }
+    }
+    assert_eq!(created_count, 1);
+    assert_eq!(skipped_count, 7);
+    assert_eq!(cas.list_versions(scope_a, dedup_doc).await.unwrap().len(), 3);
+
+    // 12. Chunk deduplication, ascending hash write order, and cross-document reverse-order concurrency
+    let mut blocks: Vec<String> = (0..6)
+        .map(|i| format!("块序号{:02}-{}", i, "跨文档并发反序写块防死锁测试载荷".repeat(16)))
+        .collect();
+    // Sort blocks by descending hash so forward document order is strictly reverse-hash order.
+    blocks.sort_by(|a, b| {
+        let ha = hash_bytes(HashAlg::Sha256, format!("{}\n\n", a).as_bytes());
+        let hb = hash_bytes(HashAlg::Sha256, format!("{}\n\n", b).as_bytes());
+        hb.cmp(&ha)
+    });
+
+    // Document with reverse-hash blocks AND duplicate block reference:
+    // put_chunks MUST receive deduplicated, strictly ascending hashes,
+    // while Manifest.entries MUST preserve original order and duplicate reference.
+    let dup_doc_text = format!(
+        "{}\n\n{}\n\n{}\n\n{}\n",
+        blocks[0], blocks[1], blocks[0], blocks[2]
+    );
+    counter.reset();
+    let dup_res = cas
+        .save_version(scope_a, "dup-order-doc", &dup_doc_text, SaveOptions::default())
+        .await
+        .unwrap();
+    let batches = counter.written_batches();
+    assert_eq!(batches.len(), 1);
+    let written = &batches[0];
+    assert_eq!(written.len(), 3);
+    assert!(
+        written.windows(2).all(|w| w[0] < w[1]),
+        "put_chunks must receive strictly ascending deduplicated hashes: {:?}",
+        written
+    );
+    let chunk_entries: Vec<ChunkHash> = dup_res
+        .manifest
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            ManifestEntry::Chunk { hash, .. } => Some(hash.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chunk_entries.len(), 4);
+    assert_eq!(chunk_entries[0], chunk_entries[2]);
+    assert_eq!(
+        cas.get_latest(scope_a, "dup-order-doc").await.unwrap().text,
+        dup_doc_text
+    );
+
+    // Direct ChunkStore::put_chunks with unsorted duplicates & corrupted duplicate check.
+    let direct_payloads: Vec<ChunkPayload> = blocks
+        .iter()
+        .map(|b| {
+            let bytes = format!("direct-{}", b).into_bytes();
+            let hash = hash_bytes(HashAlg::Sha256, &bytes);
+            ChunkPayload { hash, bytes }
+        })
+        .collect();
+    let mut unsorted_with_dups = vec![
+        direct_payloads[5].clone(),
+        direct_payloads[1].clone(),
+        direct_payloads[3].clone(),
+        direct_payloads[5].clone(),
+        direct_payloads[0].clone(),
+        direct_payloads[1].clone(),
+    ];
+    let inserted = store
+        .put_chunks("direct-order-scope", &unsorted_with_dups)
+        .await
+        .unwrap();
+    assert_eq!(inserted, 4);
+    // Re-inserting same unsorted batch inserts 0.
+    assert_eq!(
+        store
+            .put_chunks("direct-order-scope", &unsorted_with_dups)
+            .await
+            .unwrap(),
+        0
+    );
+    // A batch containing a corrupted duplicate payload must be rejected before dedup drops it.
+    let mut bad_dup = direct_payloads[0].clone();
+    bad_dup.bytes[0] ^= 0x01;
+    unsorted_with_dups.push(bad_dup);
+    assert!(store
+        .put_chunks("direct-order-scope", &unsorted_with_dups)
+        .await
+        .is_err());
+
+    // Cross-document reverse-order concurrent chunk writes within the same scope.
+    let reverse_scope = "cross-doc-reverse-scope";
+    let mut cross_handles = Vec::new();
+    for round in 0..4usize {
+        let round_blocks: Vec<String> = (0..6)
+            .map(|i| {
+                format!(
+                    "round-{}-block-{}-{}",
+                    round,
+                    i,
+                    "reverse-concurrent-chunk-write-".repeat(12)
+                )
+            })
+            .collect();
+        let fwd_text = round_blocks.join("\n\n") + "\n";
+        let mut rev_blocks = round_blocks.clone();
+        rev_blocks.reverse();
+        let rev_text = rev_blocks.join("\n\n") + "\n";
+
+        let c1 = cas.clone();
+        let fwd_doc = format!("cross-fwd-{}", round);
+        let fwd_expected = fwd_text.clone();
+        cross_handles.push(tokio::spawn(async move {
+            c1.save_version(reverse_scope, &fwd_doc, &fwd_text, SaveOptions::default())
+                .await
+                .unwrap();
+            let got = c1.get_latest(reverse_scope, &fwd_doc).await.unwrap();
+            assert_eq!(got.text, fwd_expected);
+            c1.verify(reverse_scope, &fwd_doc, 1).await.unwrap();
+        }));
+
+        let c2 = cas.clone();
+        let rev_doc = format!("cross-rev-{}", round);
+        let rev_expected = rev_text.clone();
+        cross_handles.push(tokio::spawn(async move {
+            c2.save_version(reverse_scope, &rev_doc, &rev_text, SaveOptions::default())
+                .await
+                .unwrap();
+            let got = c2.get_latest(reverse_scope, &rev_doc).await.unwrap();
+            assert_eq!(got.text, rev_expected);
+            c2.verify(reverse_scope, &rev_doc, 1).await.unwrap();
+        }));
+
+        // Also stress direct put_chunks concurrently in opposite orders on the same scope.
+        let s1 = store.clone();
+        let s2 = store.clone();
+        let raw_fwd: Vec<ChunkPayload> = (0..6)
+            .map(|i| {
+                let bytes = format!("raw-r{}-b{}-{}", round, i, "z".repeat(300)).into_bytes();
+                let hash = hash_bytes(HashAlg::Sha256, &bytes);
+                ChunkPayload { hash, bytes }
+            })
+            .collect();
+        let mut raw_rev = raw_fwd.clone();
+        raw_rev.reverse();
+        cross_handles.push(tokio::spawn(async move {
+            s1.put_chunks(reverse_scope, &raw_fwd).await.unwrap();
+        }));
+        cross_handles.push(tokio::spawn(async move {
+            s2.put_chunks(reverse_scope, &raw_rev).await.unwrap();
+        }));
+    }
+    for h in cross_handles {
+        h.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -551,4 +1090,133 @@ async fn sqlite_store_passes_full_contract_and_reopen() {
         .unwrap();
     assert_eq!(latest.manifest.version, 3);
     assert_eq!(latest.text, sample_v1());
+}
+
+#[tokio::test]
+async fn fs_independent_handles_enforce_expected_version_atomically() {
+    // Independent FsStore handles have separate in-process mutexes, exercising the atomic
+    // filesystem `hard_link` conflict path used across OS processes.
+    let dir = TempDir::new().unwrap();
+    let _init = FsStore::open(dir.path()).unwrap();
+    let scope = "multi-proc-fs";
+    let doc = "shared-doc";
+
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let store = FsStore::open(dir.path()).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        handles.push(tokio::spawn(async move {
+            cas.save_version(
+                scope,
+                doc,
+                &format!("# Proc {}\n\n{}\n", i, "p".repeat(300)),
+                SaveOptions {
+                    expected_version: Some(0),
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+        }));
+    }
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(res) => {
+                assert_eq!(res.manifest.version, 1);
+                winners += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 0,
+                actual,
+                ..
+            }) => {
+                assert!(actual >= 1);
+                conflicts += 1;
+            }
+            Err(other) => panic!("unexpected fs multi-handle error: {:?}", other),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 5);
+}
+
+#[tokio::test]
+async fn sqlite_independent_connections_handle_occ_dedup_and_reverse_chunks() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("multi-conn.db");
+    let _init = SqliteStore::open(&db_path).unwrap();
+    let scope = "multi-conn-sqlite";
+    let doc = "shared-doc";
+
+    // 1. Concurrent expected_version=0 across 6 independent SQLite connections.
+    let mut create_handles = Vec::new();
+    for i in 0..6 {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        create_handles.push(tokio::spawn(async move {
+            cas.save_version(
+                scope,
+                doc,
+                &format!("# Conn {}\n\n{}\n", i, "s".repeat(300)),
+                SaveOptions {
+                    expected_version: Some(0),
+                    ..SaveOptions::default()
+                },
+            )
+            .await
+        }));
+    }
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for h in create_handles {
+        match h.await.unwrap() {
+            Ok(res) => {
+                assert_eq!(res.manifest.version, 1);
+                winners += 1;
+            }
+            Err(StoreError::VersionConflict {
+                expected: 0,
+                actual: 1,
+                ..
+            }) => {
+                conflicts += 1;
+            }
+            Err(other) => panic!("unexpected sqlite multi-conn error: {:?}", other),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(conflicts, 5);
+
+    // 2. Concurrent reverse-order chunk writes across independent connections.
+    let blocks: Vec<String> = (0..6)
+        .map(|i| format!("sqlite-multi-conn-block-{}-{}", i, "m".repeat(300)))
+        .collect();
+    let fwd_text = blocks.join("\n\n") + "\n";
+    let mut rev_blocks = blocks.clone();
+    rev_blocks.reverse();
+    let rev_text = rev_blocks.join("\n\n") + "\n";
+
+    let mut chunk_handles = Vec::new();
+    for i in 0..6 {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        let text = if i % 2 == 0 {
+            fwd_text.clone()
+        } else {
+            rev_text.clone()
+        };
+        let d = format!("rev-doc-{}", i);
+        chunk_handles.push(tokio::spawn(async move {
+            let res = cas
+                .save_version(scope, &d, &text, SaveOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(res.manifest.version, 1);
+            assert_eq!(cas.get_latest(scope, &d).await.unwrap().text, text);
+        }));
+    }
+    for h in chunk_handles {
+        h.await.unwrap();
+    }
 }

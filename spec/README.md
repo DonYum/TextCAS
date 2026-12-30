@@ -87,7 +87,39 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
    - Caller fetches only `required_hashes` for the target `scope_id`.
    - Core verifies every fetched chunk hash, reconstructs each changed span, and computes line-level diffs per changed span, reporting exact byte offsets (`old_byte_range`, `new_byte_range`) and entry ranges.
 
-## 7. Append-Only & Restore Semantics (v0.1)
+## 7. Append-Only, Restore, Optimistic Locking & Concurrency Semantics (v0.1)
 
 - Versions are immutable and append-only; no per-version deletion or chunk GC exists in v0.1.
 - `restore(scope_id, doc_id, target_version)` verifies the target version and appends a **new** version `latest + 1` reusing the target's `entries`, `total_bytes`, and `content_hash`, with `parent_version = latest` and `restored_from = target_version`.
+
+### 7.1 Optimistic Concurrency Control (`expected_version`)
+
+- Both `save_version` and `restore` accept an optional `expected_version: Option<u64>`:
+  - `None` (default): unconditional linear append at `latest + 1`.
+  - `Some(0)`: requires the document to not yet exist (`actual == 0`), creating `v1` atomically.
+  - `Some(v)` (`v >= 1`): requires the current latest version to equal `v`, creating `v + 1` atomically.
+- Every `ManifestStore` implementation MUST validate `expected_version` inside its atomic write critical section (e.g., write lock, `BEGIN IMMEDIATE` / `SERIALIZABLE` transaction, or atomic non-overwriting file link without retrying past `expected + 1`).
+- On mismatch (`actual != expected`), the store MUST NOT append a new version (rollback / no-op on version history) and MUST return a structured version-conflict error containing `(scope_id, doc_id, expected, actual)`, where `actual = 0` indicates the document does not exist.
+
+### 7.2 No-Op Save Deduplication (`skip_if_unchanged`)
+
+- `save_version` accepts `skip_if_unchanged: bool` (default `false` for backward compatibility).
+- When `skip_if_unchanged = true`:
+  - `expected_version` (if provided) MUST be checked **first**; a stale `expected_version` MUST still fail with a version-conflict error even when the latest version happens to have identical content.
+  - If a latest version already exists and its `(hash_alg, total_bytes, content_hash)` matches the incoming content (checked atomically inside the manifest write critical section so concurrent identical saves cannot both append), no new version is appended; the operation returns the existing latest `Manifest` with `unchanged = true` (and skips chunk writes on the non-racing fast path, yielding `chunks_written = 0`).
+  - If the document does not yet exist (`actual == 0`), `v1` is created normally with `unchanged = false`.
+- When `skip_if_unchanged = false`, saving identical content still appends a new version (`unchanged = false`).
+- `restore` always appends a new version recording `restored_from = target_version` (subject to `expected_version` validation when provided).
+
+### 7.3 Deterministic Chunk Write Ordering (Deadlock Prevention)
+
+- Before writing chunks to storage, the service layer and every `ChunkStore` implementation MUST validate all input chunks against `(hash, size)` and UTF-8 rules, deduplicate them by `hash`, and write them in strictly ascending lexicographical `hash` order.
+- Enforcing a global lock/insert order on `(scope_id, hash)` eliminates AB-BA unique-key deadlocks in relational backends when concurrent writers save overlapping chunks in opposite orders within the same scope.
+- `Manifest.entries` MUST still preserve the original document order and any duplicate chunk references required for lossless reconstruction.
+
+### 7.4 CLI Conflict Exit Code Convention
+
+- `0`: success.
+- `1`: general error (I/O, validation, corruption, not found, etc.).
+- `2`: CLI argument / usage parse error.
+- `3`: optimistic concurrency version conflict (`VersionConflict`). With `--json`, structured conflict JSON (`error = "version_conflict"`, `code = 3`, `scope_id`, `doc_id`, `expected`, `actual`, `message`) is written to `stderr`.
