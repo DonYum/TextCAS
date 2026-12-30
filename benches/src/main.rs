@@ -1,5 +1,6 @@
 mod core_bench;
 mod gc;
+mod operations;
 mod storage;
 
 use textcas_store::{FsStore, PostgresStore, SqliteStore};
@@ -24,6 +25,20 @@ fn main() {
         .unwrap()
         .block_on(async {
             match args[2].as_str() {
+                "memory" if mode == "ops" => {
+                    operations::run(textcas_store::InMemoryStore::new(), &args).await
+                }
+                "memory" => storage::run(textcas_store::InMemoryStore::new(), mode).await,
+                "fs" if mode == "ops" => {
+                    operations::run(FsStore::open(tmp.path()).unwrap(), &args).await
+                }
+                "sqlite" if mode == "ops" => {
+                    operations::run(
+                        SqliteStore::open(tmp.path().join("data.db")).unwrap(),
+                        &args,
+                    )
+                    .await
+                }
                 "fs" => storage::run(FsStore::open(tmp.path()).unwrap(), mode).await,
                 "sqlite" => {
                     storage::run(SqliteStore::open(tmp.path().join("data.db")).unwrap(), mode).await
@@ -35,7 +50,9 @@ fn main() {
                         .unwrap();
                     let url = format!("postgres://bench@127.0.0.1:{port}/postgres");
                     let pg = PostgresStore::connect(&url).await.unwrap();
-                    if matches!(mode, "seed" | "sweep" | "verify") {
+                    if mode == "ops" {
+                        operations::run(pg, &args).await;
+                    } else if matches!(mode, "seed" | "sweep" | "verify") {
                         gc::run(pg, mode, args[3].parse().unwrap()).await;
                     } else {
                         storage::run(pg, mode).await
