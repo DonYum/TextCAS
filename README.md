@@ -12,8 +12,8 @@ Each version is stored as an immutable **Manifest** (Schema 1 JSON) rather than 
 - **Longer segments are stored as immutable content-addressed Chunks** addressed strictly by `(scope_id, hash)` (`sha256`) for multi-tenant isolation.
 - **Schema-ready for future evolution**: `ManifestEntry::Tree` is reserved in Schema 1 for recursive sub-manifests, and optional `parent_version` is populated/reserved for future proposal/draft branching.
 - **Two-stage Sans-I/O diff**:
-  1. `plan_diff` aligns manifests purely by entry signatures—identical chunks are skipped without loading chunk bodies.
-  2. `execute_diff` fetches only changed chunk hashes and computes fine-grained line diffs.
+  1. `plan_diff` (in `textcas-core`, zero I/O) aligns manifests purely by entry signatures—identical chunks are skipped without loading chunk bodies, returning only changed `required_hashes`.
+  2. The store/service layer (`TextCas::diff` in `crates/textcas-store/src/service.rs`) fetches only `required_hashes` from `ChunkStore` and passes them to pure `execute_diff` (in `textcas-core`) for chunk verification and fine-grained line diffs.
 
 ## Repository Layout
 
