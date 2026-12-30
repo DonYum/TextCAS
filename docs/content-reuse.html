@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TextCAS · 内容复用的校验边界</title>
+<style>
+:root{color-scheme:light dark;--accent:#096355;--muted:#4b5b70;--note:#eaf6f4;--line:#cad7da}
+@media(prefers-color-scheme:dark){:root{--accent:#80dcca;--muted:#b9c8d8;--note:#183635;--line:#45565b}}
+body{font:16px/1.75 system-ui,sans-serif;max-width:920px;margin:auto;padding:2rem 5vw 4rem;overflow-wrap:anywhere}
+h1,h2{line-height:1.3;letter-spacing:-.03em}h1{font-size:clamp(1.8rem,5vw,2.6rem)}h2{margin-top:2rem;font-size:1.4rem}
+small,caption{color:var(--muted)}strong,h2{color:var(--accent)}
+aside,pre{background:var(--note);padding:1rem 1.2rem;border-radius:10px}code,pre{font: .92em/1.65 monospace}pre{white-space:pre-wrap}
+table{border-collapse:collapse;width:100%;font-size:.95rem}td,th{border-bottom:1px solid var(--line);text-align:left;vertical-align:top;padding:.6rem}th:first-child{width:20%}thead th{color:var(--accent)}
+@media(max-width:640px){table,tbody,tr,th,td{display:block}thead{display:none}tr{border-bottom:1px solid var(--line);padding:.5rem 0}td,th{border:none;padding:.2rem 0}th:first-child{width:auto;color:var(--accent)}}
+</style>
+<main>
+<small>TextCAS　/　Schema 1　/　核对基线 main@0afbb2e</small>
+<h1>摘要相同，能否安全复用内容？</h1>
+<aside><strong>理论上有碰撞可能。实际能做的防御取决于手上有哪些字节。</strong>
+保存和导入时，只要能拿到两份明文，就先按协议校验，再逐字节比对。若不一致，拒绝复用或跳过保存，保留旧历史。只拿到一份正文或两份引用时，无法从摘要还原另一份原文。需要核对存储完整性时请运行 <code>verify</code>，不要把空 Diff 当作验证结果。</aside>
+<p>本次用受控替身给等长的 <code>left</code> 和 <code>east</code> 标上同一键或摘要。改动前，内存、FS 和 SQLite 的底层原子保存会返回未变化，两份内联清单的 Diff 也会跳过矛盾内容。修复后这些案例均报错。测试没有生成或发现真实碰撞，也没有替换生产哈希算法。</p>
+<h2>四类问题如何区分</h2>
+<ul>
+<li><strong>同键异内容</strong>　两个输入声称属于同一个地址。先分别验证，若都通过但明文不同，重复计算同一摘要仍无法区分它们。应比较字节，拒绝覆盖。</li>
+<li><strong>存储损坏</strong>　缺块、解压失败、无效 UTF-8、长度或摘要不符均可直接报错。单凭校验失败无法推断发生了碰撞。</li>
+<li><strong>作用域混用</strong>　同文在两个作用域有相同摘要是正常现象。所有存取都需指定 <code>(scope_id, hash)</code>。即使字节完全相同，也不能借用另一个作用域的记录。</li>
+<li><strong>过期缓存</strong>　前一次读到的正文通过校验，无法证明本次重新从文件、数据库、外部调用者或解压器获得的字节仍然正确。读过再损坏的 SQLite 回归覆盖了这个区别。</li>
+</ul>
+<h2>路径与证据</h2>
+<p>依据 <code>spec/README.md</code> 第 2、3、6–9 节和 <code>spec/vectors/</code> 三组向量。块地址取原始 UTF-8，树地址取压缩前的规范 JSON，树引用长度按展开正文计算。全文摘要覆盖按顺序拼接的原文，包括每次重复引用。</p>
+<table><thead><tr><th>操作</th><th>能取得的证据与处理</th><th>边界</th></tr></thead><tbody>
+<tr><th>纯核分块与批内去重</th><td>Rust 的叶块和树节点共用地址表。命中时比较已保留的字节。若出现冲突，无错误返回值的分块接口将整篇原文内联。Go 分块器只写平铺块，内联冲突片段。</td><td>写入批次逐项验长度、SHA-256 和 UTF-8，比较重复项再按哈希升序写。内联兜底牺牲去重，避免产生歧义引用。</td></tr>
+<tr><th>内存、FS、SQLite</th><td>写块、同库保存和导入复用时都有输入与旧块。解码后验旧块并比对明文。FS 同时覆盖文件发布时出现已有目标的路径，SQLite 校验物理长度后再比较。</td><td>zstd 仅改变存储表示。不能按压缩帧判断正文是否相同。FS 多文件发布没有数据库式整体回滚。</td></tr>
+<tr><th>PostgreSQL</th><td>Rust 大批预查只返回键，用于减少发送量。插入后新语句按作用域回读，逐项比对，再校验清单和全文后提交。直接写块、归档导入若发生复用也回读核对。Go 的 pgx 和 database/sql 共用 pgstore。</td><td>保留作用域锁、文档锁、期望版本检查和写块顺序。外部持有的 Go 事务遇错须由调用方回滚。Go 不负责解压 Rust 的 zstd 帧。</td></tr>
+<tr><th>跳过空变更</th><td>先检查 expected_version。算法、长度和全文摘要相同才进入复核。Rust 同库先独立取齐旧版本，防止新输入掩盖缺块。条目相同则比较同键明文，重新切分时重构两边再比。Go 直接比较旧文和输入。</td><td>相同文本允许不同切法。分块变化时会多占一份重构正文和候选块内存。确认不变的常规路径零写块。</td></tr>
+<tr><th>分离存储与装饰器</th><td>本地同库须存储身份匹配才走原子写。分离路径由块后端核对明文，服务在预检和并发追加返回未变化时都重构并比较输入。只操作清单时，两边纯内联可直接核实。</td><td>只持有清单的后端不能证明外部块一致。自定义 ChunkStore 须遵守写入契约。分离提交失败可能留下孤块，发布保护不提供跨库回滚。PG 清单后端优先使用自己的原子写入器，应配对同一块库。</td></tr>
+<tr><th>重构、校验、恢复</th><td>仅有目标版本和引用。从本作用域加载，逐引用验长度、UTF-8、摘要，树验规范编码、深度递减、防环及展开长度。重算全文长度和摘要。恢复追加新版本并记录来源。</td><td>共享子树每次出现都计入正文。没有外部原件时无法区分同样满足所有校验的另一份内容，也不能证明作者身份。</td></tr>
+<tr><th>版本 Diff</th><td>第一阶段依据清单和签名对齐，全文快速路径及相等段都核对重叠内联字节，切分边界可不同。树签名区分深度、展开长度和节点地址。</td><td>跳过的引用只有摘要与元数据，未变块和子树零块读取。第二阶段验证所需节点和叶块，不做两篇全文审计。</td></tr>
+<tr><th>草稿 Diff 与 WASM</th><td>草稿有全文，旧版只有清单与按需取得的块。核对跳过区间可见的旧版内联字节和草稿切片。WASM 将外部输入转入 Rust 纯核。</td><td>旧版未取的块仍依赖签名。两阶段调用者应保持输入一致，变更草稿或清单后重新规划。纯核块映射本身不含租户信息，须由宿主隔离。</td></tr>
+<tr><th>归档迁移</th><td>导出按作用域收集并复核正文。导入校验逐块内容、重复键、清单与全文、尾部计数和归档摘要。相同版本比较整个清单，目标已有块再比较明文。</td><td>目标无旧块时只持有归档这一份。归档自校验不证明外部来源可信。版本幂等也不应绕过目标块检查。</td></tr>
+</tbody></table>
+<h2>能否省掉重复校验</h2>
+<p><code>docs/benchmarks.md</code> 的 1 MB 压缩树形源码样本中，SHA-256 在打开和全块复用追加时分别占 CPU 采样的 59.26% 和 68.65%。其中还包括必要的块与全文校验，这两个比例不能直接换算成可节省时间。</p>
+<p><strong>保留正常校验，增加直接比较。</strong> 原路径能检测普通损坏，但分别校验两份内容不能代替字节比较。新增比较按实际比较的字节数消耗 CPU，无需为了未变 Diff 额外取块。没有改 Schema 1、公开接口或哈希算法。</p>
+<p><strong>本次未引入校验缓存。</strong> 若后续试验，仅可在同一次操作、同一作用域内，把结果绑定到仍被持有且不可变的那份缓冲区。不能按裸哈希、地址或历史成功记录跳过新读校验。每处引用仍检查长度、节点类型与深度、子树边界和全文摘要。Go 可变切片和 JS 输入须先取得不可变快照。采用前需用冻结样本交错复测延迟、CPU 和峰值内存，本次不作提速声明。</p>
+<h2>本地复现</h2>
+<p>在仓库根目录运行。PostgreSQL 脚本创建独立的临时 PG17 数据库，测试会故意破坏测试行。请勿指向业务库。离线命令要求依赖已缓存。</p>
+<pre>cargo test --workspace --all-targets --locked --offline
+cargo test --workspace --locked --all-features --offline --test reuse --test trees
+bash scripts/test-postgres.sh
+bash scripts/test-go-postgres.sh
+(cd adapters/go &amp;&amp; CGO_ENABLED=0 go test ./... &amp;&amp; go test -race ./...)
+(cd crates/textcas-wasm &amp;&amp; npm ci &amp;&amp; npm run verify)</pre>
+<p>重点入口为 <code>textcas-store/src/reuse.rs</code> 的受控同键测试、<code>textcas-store/tests/reuse.rs</code> 的四后端与作用域回归、<code>store_backends.rs</code> 的并发返回与读取计数、<code>textcas-core/tests/trees.rs</code> 的共享子树及两类 Diff，还有 Go 的 <code>pgstore/reuse_test.go</code> 和 <code>golden_test.go</code>。未使用真实碰撞，也未量化本次防御检查的性能开销。</p>
+</main>
+</html>

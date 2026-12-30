@@ -10,8 +10,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use deadpool_postgres::{Manager, Pool};
 use textcas_core::{
-    tree::{children as tree_children, missing_chunks},
-    validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash, ChunkPayload,
+    tree::children as tree_children, validate_identifier, verify_chunk, ChunkHash, ChunkPayload,
     CoreError, HashAlg, Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION,
 };
 use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Statement, Transaction};
@@ -373,9 +372,10 @@ async fn verify_stored_with_bodies(
     stmt_read_chunks: Option<&Statement>,
     m: &Manifest,
     mut bodies: HashMap<ChunkHash, Vec<u8>>,
+    candidate: Option<crate::reuse::Candidate<'_>>,
 ) -> Result<()> {
     loop {
-        let keys = missing_chunks(m, &bodies)?;
+        let keys = crate::reuse::missing(m, &mut bodies, candidate)?;
         if keys.is_empty() {
             break;
         }
@@ -388,12 +388,23 @@ async fn verify_stored_with_bodies(
             return Err(CoreError::MissingChunk { hash }.into());
         }
     }
-    verify_manifest_integrity(m, &bodies)?;
+    crate::reuse::verify_stored(m, bodies, candidate)
+}
+
+fn compare_readback(chunks: &[ChunkPayload], stored: &HashMap<ChunkHash, Vec<u8>>) -> Result<()> {
+    for chunk in chunks {
+        let bytes = stored
+            .get(&chunk.hash)
+            .ok_or_else(|| CoreError::MissingChunk {
+                hash: chunk.hash.clone(),
+            })?;
+        crate::reuse::same_bytes(bytes, &chunk.bytes)?;
+    }
     Ok(())
 }
 
 async fn verify_stored(db: &(impl GenericClient + Sync), m: &Manifest) -> Result<()> {
-    verify_stored_with_bodies(db, None, m, HashMap::new()).await
+    verify_stored_with_bodies(db, None, m, HashMap::new(), None).await
 }
 
 async fn write_chunks(
@@ -468,14 +479,7 @@ impl ChunkStore for PostgresStore {
             if count < normalized.len() {
                 let hashes: Vec<_> = normalized.iter().map(|c| c.hash.clone()).collect();
                 let stored = read_chunks_with_stmt(&*tx, &st_read, scope, &hashes).await?;
-                for c in &normalized {
-                    if !stored.contains_key(&c.hash) {
-                        return Err(CoreError::MissingChunk {
-                            hash: c.hash.clone(),
-                        }
-                        .into());
-                    }
-                }
+                compare_readback(&normalized, &stored)?;
             }
             count
         };
@@ -599,7 +603,7 @@ async fn insert_with_stmts(
     m.validate_structure()?;
     // The fresh snapshot includes any insert we waited for on conflict.
     // Verify reused bodies together with all other references before publication.
-    verify_stored_with_bodies(tx, Some(st_read_chunks), &m, HashMap::new()).await?;
+    verify_stored_with_bodies(tx, Some(st_read_chunks), &m, HashMap::new(), None).await?;
     let restored = m.restored_from.map(bigint).transpose()?;
     let manifest_json = serde_json::to_string(&m)?;
     tx.execute(
@@ -695,8 +699,14 @@ impl AtomicWriter for PostgresStore {
                     && m.total_bytes == draft.total_bytes
                     && m.content_hash == draft.content_hash
                 {
-                    verify_stored_with_bodies(&*tx, Some(&st_read_chunks), &m, HashMap::new())
-                        .await?;
+                    verify_stored_with_bodies(
+                        &*tx,
+                        Some(&st_read_chunks),
+                        &m,
+                        HashMap::new(),
+                        Some((&draft.entries, &normalized)),
+                    )
+                    .await?;
                     tx.commit().await?;
                     return Ok(SaveResult {
                         manifest: m,
@@ -820,7 +830,8 @@ impl AtomicWriter for PostgresStore {
         // Verify every fetched chunk body and full manifest/tree integrity BEFORE committing.
         // Any missing or tampered chunk rolls back the entire transaction atomically.
         let bodies = decode_chunk_rows(fetched_rows)?;
-        verify_stored_with_bodies(&*tx, Some(&st_read_chunks), &m, bodies).await?;
+        compare_readback(&normalized, &bodies)?;
+        verify_stored_with_bodies(&*tx, Some(&st_read_chunks), &m, bodies, None).await?;
 
         tx.commit().await?;
         Ok(SaveResult {
@@ -1256,14 +1267,7 @@ impl AtomicGc for PostgresStore {
             if inserted < batch.len() {
                 let hashes: Vec<_> = batch.iter().map(|c| c.hash.clone()).collect();
                 let stored = read_chunks(&*tx, target_scope, &hashes).await?;
-                for c in batch {
-                    if !stored.contains_key(&c.hash) {
-                        return Err(CoreError::MissingChunk {
-                            hash: c.hash.clone(),
-                        }
-                        .into());
-                    }
-                }
+                compare_readback(batch, &stored)?;
             }
             chunks_written += inserted as u64;
         }

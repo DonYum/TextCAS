@@ -3,8 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use textcas_core::{
-    tree::missing_chunks, validate_identifier, validate_rfc3339_timestamp, verify_chunk,
-    verify_manifest_integrity, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
+    validate_identifier, validate_rfc3339_timestamp, ChunkHash, ChunkPayload, CoreError, Manifest,
     VersionSummary, SCHEMA_VERSION,
 };
 
@@ -46,10 +45,14 @@ impl InMemoryStore {
     }
 }
 
-fn verify_manifest_in_inner(inner: &Inner, manifest: &Manifest) -> Result<(), StoreError> {
+fn verify_manifest_in_inner(
+    inner: &Inner,
+    manifest: &Manifest,
+    candidate: Option<crate::reuse::Candidate<'_>>,
+) -> Result<(), StoreError> {
     let mut bodies = HashMap::new();
     loop {
-        let keys = missing_chunks(manifest, &bodies)?;
+        let keys = crate::reuse::missing(manifest, &mut bodies, candidate)?;
         if keys.is_empty() {
             break;
         }
@@ -63,7 +66,7 @@ fn verify_manifest_in_inner(inner: &Inner, manifest: &Manifest) -> Result<(), St
             bodies.insert(hash, decoded);
         }
     }
-    let _ = verify_manifest_integrity(manifest, &bodies)?;
+    crate::reuse::verify_stored(manifest, bodies, candidate)?;
     Ok(())
 }
 
@@ -101,10 +104,8 @@ impl ChunkStore for InMemoryStore {
         for chunk in &normalized {
             let key = ChunkKey::new(scope_id, chunk.hash.clone());
             if let Some(existing) = guard.chunks.get(&key) {
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
+                crate::reuse::verify_existing(
+                    chunk,
                     &crate::codec::decode(&chunk.hash, existing.bytes.clone())?,
                 )?;
             }
@@ -227,7 +228,11 @@ impl AtomicWriter for InMemoryStore {
                     && existing.total_bytes == draft.total_bytes
                     && existing.content_hash == draft.content_hash
                 {
-                    verify_manifest_in_inner(&guard, &existing)?;
+                    verify_manifest_in_inner(
+                        &guard,
+                        &existing,
+                        Some((&draft.entries, &normalized)),
+                    )?;
                     return Ok(SaveResult {
                         manifest: existing,
                         chunks_written: 0,
@@ -242,10 +247,8 @@ impl AtomicWriter for InMemoryStore {
         for chunk in &normalized {
             let ck = ChunkKey::new(&draft.scope_id, chunk.hash.clone());
             if let Some(existing) = guard.chunks.get(&ck) {
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
+                crate::reuse::verify_existing(
+                    chunk,
                     &crate::codec::decode(&chunk.hash, existing.bytes.clone())?,
                 )?;
             }
@@ -344,7 +347,7 @@ impl AtomicWriter for InMemoryStore {
             })?;
         target.validate_structure()?;
         target.validate_identity(scope_id, doc_id, Some(target_version))?;
-        verify_manifest_in_inner(&guard, &target)?;
+        verify_manifest_in_inner(&guard, &target, None)?;
 
         let version = latest + 1;
         let parent_version = if latest == 0 { None } else { Some(latest) };
@@ -413,6 +416,7 @@ impl ManifestStore for InMemoryStore {
                     && existing.total_bytes == draft.total_bytes
                     && existing.content_hash == draft.content_hash
                 {
+                    crate::reuse::verify_inline(existing, &draft.entries)?;
                     return Ok(AppendResult {
                         manifest: existing.clone(),
                         unchanged: true,
@@ -697,10 +701,8 @@ impl AtomicGc for InMemoryStore {
         for chunk in &normalized {
             let ck = ChunkKey::new(target_scope, chunk.hash.clone());
             if let Some(existing) = guard.chunks.get(&ck) {
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
+                crate::reuse::verify_existing(
+                    chunk,
                     &crate::codec::decode(&chunk.hash, existing.bytes.clone())?,
                 )?;
             }

@@ -43,9 +43,11 @@ pub fn normalize_chunks_for_write(
             chunk.bytes.len() as u64,
             &chunk.bytes,
         )?;
-        unique
-            .entry(chunk.hash.clone())
-            .or_insert_with(|| chunk.bytes.clone());
+        if let Some(previous) = unique.get(&chunk.hash) {
+            crate::reuse::same_bytes(previous, &chunk.bytes)?;
+        } else {
+            unique.insert(chunk.hash.clone(), chunk.bytes.clone());
+        }
     }
     Ok(unique
         .into_iter()
@@ -161,7 +163,8 @@ pub trait ChunkStore: Send + Sync {
     }
 
     /// Idempotently store chunks under `scope_id`. Implementations MUST deduplicate and write
-    /// chunks in ascending `hash` order after verifying every input chunk. Returns the count of
+    /// chunks in ascending `hash` order after verifying every input chunk. On reuse verify stored plaintext
+    /// and compare its exact bytes with the input before reporting success. Returns the count of
     /// newly inserted chunks.
     async fn put_chunks(
         &self,

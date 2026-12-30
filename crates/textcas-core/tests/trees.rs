@@ -207,3 +207,23 @@ fn leaf_containing_node_json_does_not_expand_unchanged_tree() {
     assert_eq!(result.stats.loaded_chunks, 1);
     assert_eq!(result.hunks[0].old_entry_range, 1..2);
 }
+
+#[test]
+fn contradictory_inline_bytes_cannot_be_skipped_by_either_diff() {
+    let left = ManifestEntry::Inline {
+        text: "left".into(),
+    };
+    let m = version(vec![left], "east");
+    let other = version(
+        vec![ManifestEntry::Inline {
+            text: "east".into(),
+        }],
+        "east",
+    );
+    assert!(plan_diff(&m, &other).is_err());
+    let cfg = ChunkConfig {
+        inline_threshold: 0,
+        ..Default::default()
+    };
+    assert!(plan_diff_against_text(&m, "east", &cfg).is_err());
+}

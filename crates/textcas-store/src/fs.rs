@@ -8,9 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use textcas_core::{
-    hash_str, tree::missing_chunks, validate_identifier, validate_rfc3339_timestamp, verify_chunk,
-    verify_manifest_integrity, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
-    VersionSummary, SCHEMA_VERSION,
+    hash_str, validate_identifier, validate_rfc3339_timestamp, ChunkHash, ChunkPayload, CoreError,
+    HashAlg, Manifest, VersionSummary, SCHEMA_VERSION,
 };
 
 use crate::error::StoreError;
@@ -98,10 +97,15 @@ impl FsStore {
         })
     }
 
-    fn verify_manifest_chunks_sync(&self, scope: &str, manifest: &Manifest) -> Result<(), StoreError> {
+    fn verify_manifest_chunks_sync(
+        &self,
+        scope: &str,
+        manifest: &Manifest,
+        candidate: Option<crate::reuse::Candidate<'_>>,
+    ) -> Result<(), StoreError> {
         let mut bodies = HashMap::new();
         loop {
-            let keys = missing_chunks(manifest, &bodies)?;
+            let keys = crate::reuse::missing(manifest, &mut bodies, candidate)?;
             if keys.is_empty() {
                 break;
             }
@@ -118,7 +122,7 @@ impl FsStore {
                 bodies.insert(hash, decoded);
             }
         }
-        let _ = verify_manifest_integrity(manifest, &bodies)?;
+        crate::reuse::verify_stored(manifest, bodies, candidate)?;
         Ok(())
     }
 
@@ -137,10 +141,8 @@ impl FsStore {
             let target = self.chunk_path(scope, &chunk.hash);
             match fs::read(&target) {
                 Ok(existing) => {
-                    let _ = verify_chunk(
-                        HashAlg::Sha256,
-                        &chunk.hash,
-                        chunk.bytes.len() as u64,
+                    crate::reuse::verify_existing(
+                        chunk,
                         &crate::codec::decode(&chunk.hash, existing)?,
                     )?;
                     reused_paths.push(target);
@@ -172,10 +174,8 @@ impl FsStore {
                     inserted += 1;
                 } else {
                     let existing = fs::read(target)?;
-                    verify_chunk(
-                        HashAlg::Sha256,
-                        &chunk.hash,
-                        chunk.bytes.len() as u64,
+                    crate::reuse::verify_existing(
+                        chunk,
                         &crate::codec::decode(&chunk.hash, existing)?,
                     )?;
                     bump_file_mtime(target);
@@ -185,7 +185,11 @@ impl FsStore {
         Ok(inserted)
     }
 
-    fn append_manifest_locked(&self, draft: ManifestDraft) -> Result<AppendResult, StoreError> {
+    fn append_manifest_locked(
+        &self,
+        draft: ManifestDraft,
+        candidate: Option<&[ChunkPayload]>,
+    ) -> Result<AppendResult, StoreError> {
         let doc_dir = self.doc_dir(&draft.scope_id, &draft.doc_id);
 
         let check_unchanged = |latest: u64| -> Result<Option<Manifest>, StoreError> {
@@ -201,6 +205,15 @@ impl FsStore {
                 && existing.total_bytes == draft.total_bytes
                 && existing.content_hash == draft.content_hash
             {
+                if let Some(chunks) = candidate {
+                    self.verify_manifest_chunks_sync(
+                        &draft.scope_id,
+                        &existing,
+                        Some((&draft.entries, chunks)),
+                    )?;
+                } else {
+                    crate::reuse::verify_inline(&existing, &draft.entries)?;
+                }
                 Ok(Some(existing))
             } else {
                 Ok(None)
@@ -651,7 +664,11 @@ impl AtomicWriter for FsStore {
                     && existing.total_bytes == draft.total_bytes
                     && existing.content_hash == draft.content_hash
                 {
-                    this.verify_manifest_chunks_sync(&draft.scope_id, &existing)?;
+                    this.verify_manifest_chunks_sync(
+                        &draft.scope_id,
+                        &existing,
+                        Some((&draft.entries, &normalized)),
+                    )?;
                     return Ok(SaveResult {
                         manifest: existing,
                         chunks_written: 0,
@@ -663,10 +680,7 @@ impl AtomicWriter for FsStore {
 
             let chunks_written = this.write_chunks_locked(&draft.scope_id, &normalized, compress)?;
             let chunks_reused = normalized.len().saturating_sub(chunks_written);
-            let appended = this.append_manifest_locked(draft)?;
-            if appended.unchanged {
-                this.verify_manifest_chunks_sync(&appended.manifest.scope_id, &appended.manifest)?;
-            }
+            let appended = this.append_manifest_locked(draft, Some(&normalized))?;
             Ok(SaveResult {
                 manifest: appended.manifest,
                 chunks_written,
@@ -710,7 +724,7 @@ impl AtomicWriter for FsStore {
             let target = decode_stored_manifest(&bytes, &target_path)?;
             target.validate_structure()?;
             target.validate_identity(&scope, &doc, Some(target_version))?;
-            this.verify_manifest_chunks_sync(&scope, &target)?;
+            this.verify_manifest_chunks_sync(&scope, &target, None)?;
 
             let draft = ManifestDraft {
                 hash_alg: target.hash_alg,
@@ -728,7 +742,7 @@ impl AtomicWriter for FsStore {
                 expected_version: opts.expected_version,
                 skip_if_unchanged: false,
             };
-            Ok(this.append_manifest_locked(draft)?.manifest)
+            Ok(this.append_manifest_locked(draft, None)?.manifest)
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
@@ -757,7 +771,7 @@ impl ManifestStore for FsStore {
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = this.lock_exclusive()?;
-            this.append_manifest_locked(draft)
+            this.append_manifest_locked(draft, None)
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?

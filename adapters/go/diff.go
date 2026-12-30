@@ -210,6 +210,18 @@ func PlanDiffAgainstText(manifest *Manifest, draftText string, cfg ChunkConfig) 
 	if err != nil {
 		return nil, err
 	}
+	for _, seg := range plan.Segments {
+		if seg.Kind != PlanSegmentUnchanged {
+			continue
+		}
+		offset := seg.NewByteRange.Start
+		for _, entry := range manifest.Entries[seg.OldEntryRange.Start:seg.OldEntryRange.End] {
+			if entry.Type == EntryTypeInline && entry.Text != draftText[offset:offset+entry.ByteLen()] {
+				return nil, fmt.Errorf("%w: equal digest contradicts draft text", ErrInvalidDiffPlan)
+			}
+			offset += entry.ByteLen()
+		}
+	}
 	if !plan.Stats.IsIdentical && (hasTreeEntry(manifest.Entries) || hasTreeEntry(draft.Entries)) {
 		oldCopy := make([]ManifestEntry, len(manifest.Entries))
 		copy(oldCopy, manifest.Entries)
@@ -398,6 +410,9 @@ func alignEntries(alg HashAlg, oldEntries, newEntries []ManifestEntry, collectNe
 	for _, op := range ops {
 		switch op.kind {
 		case opEqual:
+			if err := checkInlineOverlap(oldEntries[op.oldStart:op.oldEnd], newEntries[op.newStart:op.newEnd]); err != nil {
+				return nil, err
+			}
 			cnt := countChunkEntries(oldEntries[op.oldStart:op.oldEnd])
 			unchangedEntries += op.oldEnd - op.oldStart
 			skippedChunks += cnt
@@ -491,6 +506,27 @@ func projectEntryRanges(entries []ManifestEntry, hunks []DiffHunk, isOld bool) {
 	}
 }
 
+// Compare all overlapping inline bytes, even across different chunk boundaries.
+func checkInlineOverlap(left, right []ManifestEntry) error {
+	var a, b uint64
+	for len(left) > 0 && len(right) > 0 {
+		x, y := left[0], right[0]
+		n := min(x.ByteLen()-a, y.ByteLen()-b)
+		if x.Type == EntryTypeInline && y.Type == EntryTypeInline && x.Text[a:a+n] != y.Text[b:b+n] {
+			return fmt.Errorf("%w: equal digest contradicts inline text", ErrInvalidDiffPlan)
+		}
+		a += n
+		b += n
+		if a == x.ByteLen() {
+			left, a = left[1:], 0
+		}
+		if b == y.ByteLen() {
+			right, b = right[1:], 0
+		}
+	}
+	return nil
+}
+
 func planEntries(
 	alg HashAlg,
 	oldEntries []ManifestEntry, oldTotal uint64, oldHash string,
@@ -498,6 +534,9 @@ func planEntries(
 	collectNewChunks bool,
 ) (*DiffPlan, error) {
 	if oldHash == newHash && oldTotal == newTotal {
+		if err := checkInlineOverlap(oldEntries, newEntries); err != nil {
+			return nil, err
+		}
 		skipped := countChunkEntries(oldEntries)
 		var segments []PlanSegment
 		if len(oldEntries) > 0 || len(newEntries) > 0 {
@@ -544,6 +583,9 @@ func planEntries(
 	for _, op := range ops {
 		switch op.kind {
 		case opEqual:
+			if err := checkInlineOverlap(oldEntries[op.oldStart:op.oldEnd], newEntries[op.newStart:op.newEnd]); err != nil {
+				return nil, err
+			}
 			cnt := countChunkEntries(oldEntries[op.oldStart:op.oldEnd])
 			unchangedEntries += op.oldEnd - op.oldStart
 			skippedChunks += cnt
