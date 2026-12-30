@@ -1690,3 +1690,282 @@ fn cli_e2e_diff_boundary_regressions_on_sqlite_and_fs() {
         }
     }
 }
+
+#[test]
+fn verify_detects_missing_history_versions_and_truncated_manifests_with_exit_5() {
+    // --- SQLite: v1 -> v2 -> restore v1 (v3), delete v2 -> verify --all / doc / v3 all exit 5 ---
+    {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("chain.db");
+        let db_str = db.to_str().unwrap();
+
+        assert!(run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "put", "doc.md", "--text", "v1\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "put", "doc.md", "--text", "v2\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "restore", "doc.md", "1",
+        ]).status.success());
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM manifests WHERE scope_id='s1' AND doc_id='doc.md' AND version=2",
+                [],
+            )
+            .unwrap();
+        }
+
+        for extra in [
+            vec!["--json", "verify", "--all"],
+            vec!["--json", "verify", "doc.md"],
+            vec!["--json", "verify", "doc.md", "--version", "3"],
+        ] {
+            let mut args = vec!["--backend", "sqlite", "--store", db_str, "--scope", "s1"];
+            args.extend(extra);
+            let out = run_cli(&args);
+            assert_eq!(out.status.code(), Some(5), "args={:?} stderr={}", args, String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"], "integrity_error");
+            assert_eq!(err["code"], 5);
+        }
+
+        // Truncated manifest JSON in SQLite also returns exit code 5.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE manifests SET manifest_json = '{\"schema\":1' WHERE scope_id='s1' AND doc_id='doc.md' AND version=1",
+                [],
+            )
+            .unwrap();
+        }
+        let out = run_cli(&[
+            "--backend", "sqlite", "--store", db_str, "--scope", "s1",
+            "--json", "verify", "doc.md", "--version", "1",
+        ]);
+        assert_eq!(out.status.code(), Some(5));
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], "integrity_error");
+        assert_eq!(err["code"], 5);
+    }
+
+    // --- FS: v1 -> v2 -> restore v1 (v3), delete v2 AND truncate v2 JSON -> exit code 5 ---
+    {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("chain-fs");
+        let root_str = root.to_str().unwrap();
+
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "put", "doc.md", "--text", "v1\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "put", "doc.md", "--text", "v2\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "restore", "doc.md", "1",
+        ]).status.success());
+
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "s1");
+        let doc_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "doc.md");
+        let doc_dir = root
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("docs")
+            .join(doc_hash.as_str());
+        let v2_path = doc_dir.join("v0000000002.json");
+
+        // Case A: Truncated v2 JSON -> exit code 5
+        let saved_v2 = std::fs::read(&v2_path).unwrap();
+        std::fs::write(&v2_path, b"{\"schema\": 1, \"broken").unwrap();
+        for extra in [
+            vec!["--json", "verify", "--all"],
+            vec!["--json", "verify", "doc.md"],
+            vec!["--json", "verify", "doc.md", "--version", "2"],
+        ] {
+            let mut args = vec!["--backend", "fs", "--store", root_str, "--scope", "s1"];
+            args.extend(extra);
+            let out = run_cli(&args);
+            assert_eq!(out.status.code(), Some(5), "truncated FS args={:?} stderr={}", args, String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"], "integrity_error");
+            assert_eq!(err["code"], 5);
+        }
+
+        // Case B: Deleted v2 -> exit code 5
+        std::fs::remove_file(&v2_path).unwrap();
+        for extra in [
+            vec!["--json", "verify", "--all"],
+            vec!["--json", "verify", "doc.md"],
+            vec!["--json", "verify", "doc.md", "--version", "3"],
+        ] {
+            let mut args = vec!["--backend", "fs", "--store", root_str, "--scope", "s1"];
+            args.extend(extra);
+            let out = run_cli(&args);
+            assert_eq!(out.status.code(), Some(5), "deleted FS v2 args={:?} stderr={}", args, String::from_utf8_lossy(&out.stderr));
+            assert!(out.stdout.is_empty());
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(err["error"], "integrity_error");
+            assert_eq!(err["code"], 5);
+        }
+
+        // Case C: Restore v2, delete v1 -> v3 restored_from=1 is dangling -> exit code 5
+        std::fs::write(&v2_path, saved_v2).unwrap();
+        std::fs::remove_file(doc_dir.join("v0000000001.json")).unwrap();
+        let out = run_cli(&[
+            "--backend", "fs", "--store", root_str, "--scope", "s1",
+            "--json", "verify", "doc.md", "--version", "3",
+        ]);
+        assert_eq!(out.status.code(), Some(5));
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], "integrity_error");
+        assert_eq!(err["code"], 5);
+    }
+}
+
+#[test]
+fn json_contracts_for_completions_arg_errors_log_missing_and_config_fallback_and_init_redaction() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg = home.join(".config");
+    let global_cfg_dir = xdg.join("textcas");
+    let ws = tmp.path().join("ws-scope-only");
+    let pg_ws = tmp.path().join("pg-init-ws");
+    std::fs::create_dir_all(&global_cfg_dir).unwrap();
+    std::fs::create_dir_all(ws.join(".textcas")).unwrap();
+    std::fs::create_dir_all(&pg_ws).unwrap();
+
+    // 1. `--json completions bash|zsh|fish` emits valid structured JSON.
+    for (shell, marker) in [
+        ("bash", "_textcas_completions"),
+        ("zsh", "#compdef textcas"),
+        ("fish", "complete -c textcas"),
+    ] {
+        let out = clean_cmd()
+            .current_dir(&ws)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args(["--json", "completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["shell"], shell);
+        assert!(parsed["script"].as_str().unwrap().contains(marker));
+    }
+
+    // 2. `--json put` missing required arg emits structured JSON on stderr with exit code 2.
+    let out = clean_cmd()
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--json", "put"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let arg_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(arg_err["error"], "invalid_arguments");
+    assert_eq!(arg_err["code"], 2);
+    assert!(!arg_err["message"].as_str().unwrap().is_empty());
+
+    // 3. Workspace config setting ONLY `scope` falls back to global user config's `store` & `backend`.
+    let global_db = tmp.path().join("global.db");
+    std::fs::write(
+        global_cfg_dir.join("config.toml"),
+        format!("backend = \"sqlite\"\nstore = '{}'\nscope = \"global\"\n", global_db.display()),
+    )
+    .unwrap();
+    std::fs::write(ws.join(".textcas/config.toml"), "scope = \"ws-only\"\n").unwrap();
+
+    let out = clean_cmd()
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--json", "stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stats: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats["scope_id"], "ws-only");
+    assert_eq!(stats["document_count"], 0);
+
+    // 4. `log missing` returns exit code 4 with structured `not_found` JSON.
+    let out = clean_cmd()
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--json", "log", "missing-doc.md"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty());
+    let nf: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(nf["error"], "not_found");
+    assert_eq!(nf["resource"], "document");
+    assert_eq!(nf["code"], 4);
+
+    // 5. `init` with PostgreSQL URI redacts password in both JSON and plain output & sets 0600 permissions.
+    let pg_uri = "postgres://alice:s3cr3t-pass@db.internal:5432/textcas";
+    let out_json = clean_cmd()
+        .current_dir(&pg_ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args([
+            "--json",
+            "--backend",
+            "postgres",
+            "--store",
+            pg_uri,
+            "init",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_json.status.success(), "stderr: {}", String::from_utf8_lossy(&out_json.stderr));
+    let stdout_json = String::from_utf8(out_json.stdout).unwrap();
+    assert!(!stdout_json.contains("s3cr3t-pass"));
+    let parsed_init: Value = serde_json::from_str(&stdout_json).unwrap();
+    assert_eq!(
+        parsed_init["store"],
+        "postgres://alice:***@db.internal:5432/textcas"
+    );
+
+    let out_human = clean_cmd()
+        .current_dir(&pg_ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args([
+            "--backend",
+            "postgres",
+            "--store",
+            pg_uri,
+            "init",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_human.status.success(), "stderr: {}", String::from_utf8_lossy(&out_human.stderr));
+    let stdout_human = String::from_utf8(out_human.stdout).unwrap();
+    assert!(!stdout_human.contains("s3cr3t-pass"));
+    assert!(stdout_human.contains("postgres://alice:***@db.internal:5432/textcas"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(pg_ws.join(".textcas/config.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 permissions on config.toml, got {:o}", mode);
+    }
+}

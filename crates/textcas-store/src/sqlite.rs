@@ -213,6 +213,20 @@ fn sqlite_err(err: rusqlite::Error) -> StoreError {
     StoreError::Sqlite(err.to_string())
 }
 
+fn decode_stored_manifest(
+    raw: &str,
+    scope: &str,
+    doc: &str,
+    version: u64,
+) -> Result<Manifest, StoreError> {
+    serde_json::from_str(raw).map_err(|e| {
+        StoreError::Integrity(format!(
+            "corrupted manifest JSON for {}/{} v{}: {}",
+            scope, doc, version, e
+        ))
+    })
+}
+
 #[async_trait]
 impl ChunkStore for SqliteStore {
     async fn put_chunks(
@@ -391,13 +405,13 @@ impl ChunkStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let (count, bytes): (i64, i64) = guard
-                .query_row(
+            let (count, bytes): (i64, i64) = retry_rusqlite(|| {
+                guard.query_row(
                     "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM chunks WHERE scope_id = ?1",
                     params![&scope],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .map_err(sqlite_err)?;
+            })?;
             Ok(ChunkStoreStats {
                 unique_chunks: count.max(0) as u64,
                 stored_bytes: bytes.max(0) as u64,
@@ -460,7 +474,12 @@ impl ManifestStore for SqliteStore {
 
                 if draft.skip_if_unchanged {
                     if let Some((_, raw)) = latest_row {
-                        let existing: Manifest = serde_json::from_str(&raw)?;
+                        let existing = decode_stored_manifest(
+                            &raw,
+                            &draft.scope_id,
+                            &draft.doc_id,
+                            latest_u64,
+                        )?;
                         existing.validate_structure()?;
                         existing.validate_identity(
                             &draft.scope_id,
@@ -567,7 +586,7 @@ impl ManifestStore for SqliteStore {
             })?;
             match json {
                 Some(raw) => {
-                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc, version)?;
                     manifest.validate_structure()?;
                     manifest.validate_identity(&scope, &doc, Some(version))?;
                     Ok(Some(manifest))
@@ -610,9 +629,10 @@ impl ManifestStore for SqliteStore {
                     if row_version < 1 {
                         return Err(StoreError::from(CoreError::InvalidVersion(0)));
                     }
-                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    let ver = row_version as u64;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc, ver)?;
                     manifest.validate_structure()?;
-                    manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
+                    manifest.validate_identity(&scope, &doc, Some(ver))?;
                     Ok(Some(manifest))
                 }
                 None => Ok(None),
@@ -659,9 +679,10 @@ impl ManifestStore for SqliteStore {
                             CoreError::InvalidVersion(0),
                         )));
                     }
-                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    let ver = row_version as u64;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc, ver)?;
                     manifest.validate_structure()?;
-                    manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
+                    manifest.validate_identity(&scope, &doc, Some(ver))?;
                     summaries.push(manifest.summary());
                 }
                 Ok(summaries)
@@ -680,53 +701,58 @@ impl ManifestStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let mut stmt = guard
-                .prepare(
-                    "SELECT m.doc_id, m.version, m.manifest_json, c.cnt \
-                     FROM manifests m \
-                     JOIN ( \
-                         SELECT doc_id, MAX(version) AS max_ver, COUNT(*) AS cnt \
-                         FROM manifests \
-                         WHERE scope_id = ?1 \
-                         GROUP BY doc_id \
-                     ) c ON m.doc_id = c.doc_id AND m.version = c.max_ver \
-                     WHERE m.scope_id = ?1 \
-                     ORDER BY m.doc_id ASC",
-                )
-                .map_err(sqlite_err)?;
-            let rows = stmt
-                .query_map(params![&scope], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .map_err(sqlite_err)?;
+            retry_tx(|| {
+                let mut stmt = guard
+                    .prepare(
+                        "SELECT m.doc_id, m.version, m.manifest_json, c.cnt \
+                         FROM manifests m \
+                         JOIN ( \
+                             SELECT doc_id, MAX(version) AS max_ver, COUNT(*) AS cnt \
+                             FROM manifests \
+                             WHERE scope_id = ?1 \
+                             GROUP BY doc_id \
+                         ) c ON m.doc_id = c.doc_id AND m.version = c.max_ver \
+                         WHERE m.scope_id = ?1 \
+                         ORDER BY m.doc_id ASC",
+                    )
+                    .map_err(map_sqlite_tx_err)?;
+                let rows = stmt
+                    .query_map(params![&scope], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(map_sqlite_tx_err)?;
 
-            let mut docs = Vec::new();
-            for row in rows {
-                let (doc_id, row_version, raw, cnt) = row.map_err(sqlite_err)?;
-                if row_version < 1 {
-                    return Err(StoreError::from(CoreError::InvalidVersion(0)));
+                let mut docs = Vec::new();
+                for row in rows {
+                    let (doc_id, row_version, raw, cnt) = row.map_err(map_sqlite_tx_err)?;
+                    if row_version < 1 {
+                        return Err(TxAttemptError::Fatal(StoreError::from(
+                            CoreError::InvalidVersion(0),
+                        )));
+                    }
+                    let ver = row_version as u64;
+                    let manifest = decode_stored_manifest(&raw, &scope, &doc_id, ver)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc_id, Some(ver))?;
+                    docs.push(DocumentSummary {
+                        scope_id: manifest.scope_id,
+                        doc_id: manifest.doc_id,
+                        latest_version: manifest.version,
+                        version_count: cnt.max(0) as u64,
+                        total_bytes: manifest.total_bytes,
+                        content_hash: manifest.content_hash,
+                        updated_at: manifest.created_at,
+                        author: manifest.author,
+                        message: manifest.message,
+                    });
                 }
-                let manifest: Manifest = serde_json::from_str(&raw)?;
-                manifest.validate_structure()?;
-                manifest.validate_identity(&scope, &doc_id, Some(row_version as u64))?;
-                docs.push(DocumentSummary {
-                    scope_id: manifest.scope_id,
-                    doc_id: manifest.doc_id,
-                    latest_version: manifest.version,
-                    version_count: cnt.max(0) as u64,
-                    total_bytes: manifest.total_bytes,
-                    content_hash: manifest.content_hash,
-                    updated_at: manifest.created_at,
-                    author: manifest.author,
-                    message: manifest.message,
-                });
-            }
-            Ok(docs)
+                Ok(docs)
+            })
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?

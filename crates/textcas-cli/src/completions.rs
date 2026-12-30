@@ -1,8 +1,10 @@
 use std::fmt::Write as _;
 
 use clap::{Arg, Command, ValueEnum};
+use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Shell {
     Bash,
     Zsh,
@@ -78,14 +80,12 @@ fn generate_bash(cmd: &Command) -> String {
             continue;
         }
         let vals = possible_values_str(arg);
-        if !vals.is_empty() {
-            if let Some(long) = arg.get_long() {
-                let _ = writeln!(
-                    out,
-                    "        --{long}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
-                    vals.join(" ")
-                );
-            }
+        if let (Some(long), false) = (arg.get_long(), vals.is_empty()) {
+            let _ = writeln!(
+                out,
+                "        --{long}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;;",
+                vals.join(" ")
+            );
         }
     }
     let _ = writeln!(out, "        --file|-f|--output|-o|--store)");
