@@ -1251,14 +1251,27 @@ struct PauseBeforeManifestStore {
     gc_cas: TextCas<SqliteStore, FsStore>,
     scope: String,
     gc_report: Arc<std::sync::Mutex<Option<textcas_store::GcReport>>>,
+    child_root: Option<std::path::PathBuf>,
 }
 
-#[async_trait::async_trait]
-impl ManifestStore for PauseBeforeManifestStore {
-    async fn append_manifest(
-        &self,
-        draft: textcas_store::ManifestDraft,
-    ) -> Result<textcas_store::AppendResult, StoreError> {
+impl PauseBeforeManifestStore {
+    async fn run_gc(&self) -> Result<(), StoreError> {
+        if let Some(root) = &self.child_root {
+            // An independent process cannot see the parent's in-memory write pins.
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "split_save_survives_cross_process_gc_before_publication",
+                    "--nocapture",
+                ])
+                .env("TEXTCAS_GC_CHILD_ROOT", root)
+                .env("TEXTCAS_GC_CHILD_SCOPE", &self.scope)
+                .output()?;
+            assert!(result.status.success(), "{result:?}");
+            let report = std::fs::read(root.join("report.json"))?;
+            *self.gc_report.lock().unwrap() = Some(serde_json::from_slice(&report)?);
+            return Ok(());
+        }
         let report = self
             .gc_cas
             .gc(
@@ -1270,6 +1283,36 @@ impl ManifestStore for PauseBeforeManifestStore {
             )
             .await?;
         *self.gc_report.lock().unwrap() = Some(report);
+        Ok(())
+    }
+}
+
+async fn split_gc_child(root: std::ffi::OsString) {
+    let root = std::path::PathBuf::from(root);
+    let scope = std::env::var("TEXTCAS_GC_CHILD_SCOPE").unwrap();
+    let manifests = SqliteStore::open(root.join("manifests.db")).unwrap();
+    let chunks = FsStore::open(root.join("chunks")).unwrap();
+    let cas = TextCas::new(manifests, chunks);
+    let report = cas
+        .gc(
+            &scope,
+            GcOptions {
+                min_age: Duration::ZERO,
+                dry_run: false,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(root.join("report.json"), serde_json::to_vec(&report).unwrap()).unwrap();
+}
+
+#[async_trait::async_trait]
+impl ManifestStore for PauseBeforeManifestStore {
+    async fn append_manifest(
+        &self,
+        draft: textcas_store::ManifestDraft,
+    ) -> Result<textcas_store::AppendResult, StoreError> {
+        self.run_gc().await?;
         self.inner.append_manifest(draft).await
     }
 
@@ -1350,17 +1393,7 @@ impl ManifestMaintenance for PauseBeforeManifestStore {
         &self,
         manifest: &textcas_core::Manifest,
     ) -> Result<textcas_store::ImportManifestOutcome, StoreError> {
-        let report = self
-            .gc_cas
-            .gc(
-                &self.scope,
-                GcOptions {
-                    dry_run: false,
-                    min_age: Duration::ZERO,
-                },
-            )
-            .await?;
-        *self.gc_report.lock().unwrap() = Some(report);
+        self.run_gc().await?;
         self.inner.put_manifest_exact(manifest).await
     }
 }
@@ -1371,12 +1404,28 @@ impl ManifestMaintenance for PauseBeforeManifestStore {
 /// The reused chunk MUST NOT be reclaimed, and the saved document MUST pass `verify_scope`.
 #[tokio::test]
 async fn split_backend_save_reusing_old_orphan_paused_before_manifest_survives_zero_min_age_gc() {
+    check_split_save(false).await;
+}
+
+#[tokio::test]
+async fn split_save_survives_cross_process_gc_before_publication() {
+    if let Some(root) = std::env::var_os("TEXTCAS_GC_CHILD_ROOT") {
+        return split_gc_child(root).await;
+    }
+    check_split_save(true).await;
+}
+
+async fn check_split_save(separate_process: bool) {
     let dir = TempDir::new().unwrap();
-    let sqlite = SqliteStore::open(dir.path().join("split-save-m.db")).unwrap();
-    let fs = FsStore::open(dir.path().join("split-save-c")).unwrap();
+    let sqlite = SqliteStore::open(dir.path().join("manifests.db")).unwrap();
+    let fs = FsStore::open(dir.path().join("chunks")).unwrap();
     let plain_cas = TextCas::new(sqlite.clone(), fs.clone());
 
-    let scope = "split-pause-save";
+    let scope = if separate_process {
+        "split-xproc-save"
+    } else {
+        "split-pause-save"
+    };
     let body = "A".repeat(3600);
     plain_cas
         .save_version(scope, "seed.md", &body, SaveOptions::default())
@@ -1394,6 +1443,7 @@ async fn split_backend_save_reusing_old_orphan_paused_before_manifest_survives_z
         gc_cas: plain_cas.clone(),
         scope: scope.to_string(),
         gc_report: Arc::clone(&gc_report),
+        child_root: separate_process.then(|| dir.path().to_path_buf()),
     };
     let writer_cas = TextCas::new(hooked_m, fs.clone());
 
@@ -1443,9 +1493,22 @@ async fn split_backend_save_reusing_old_orphan_paused_before_manifest_survives_z
 /// 0 manifests. The imported chunk MUST NOT be reclaimed, and the scope MUST pass `verify_scope`.
 #[tokio::test]
 async fn split_backend_ndjson_import_paused_before_manifest_survives_zero_min_age_gc() {
+    check_split_import(false).await;
+}
+
+#[tokio::test]
+async fn split_import_survives_cross_process_gc_before_publication() {
+    check_split_import(true).await;
+}
+
+async fn check_split_import(separate_process: bool) {
     let src_mem = InMemoryStore::new();
     let src_cas = TextCas::new(src_mem.clone(), src_mem);
-    let scope = "split-pause-import";
+    let scope = if separate_process {
+        "split-xproc-import"
+    } else {
+        "split-pause-import"
+    };
     let body = "B".repeat(3600);
     src_cas
         .save_version(scope, "imported.md", &body, SaveOptions::default())
@@ -1459,8 +1522,8 @@ async fn split_backend_ndjson_import_paused_before_manifest_survives_zero_min_ag
         .unwrap();
 
     let dir = TempDir::new().unwrap();
-    let sqlite = SqliteStore::open(dir.path().join("split-import-m.db")).unwrap();
-    let fs = FsStore::open(dir.path().join("split-import-c")).unwrap();
+    let sqlite = SqliteStore::open(dir.path().join("manifests.db")).unwrap();
+    let fs = FsStore::open(dir.path().join("chunks")).unwrap();
     let gc_cas = TextCas::new(sqlite.clone(), fs.clone());
 
     let gc_report = Arc::new(std::sync::Mutex::new(None));
@@ -1469,6 +1532,7 @@ async fn split_backend_ndjson_import_paused_before_manifest_survives_zero_min_ag
         gc_cas: gc_cas.clone(),
         scope: scope.to_string(),
         gc_report: Arc::clone(&gc_report),
+        child_root: separate_process.then(|| dir.path().to_path_buf()),
     };
     let import_cas = TextCas::new(hooked_m, fs.clone());
 

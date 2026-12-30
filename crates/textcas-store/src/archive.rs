@@ -595,6 +595,7 @@ where
 
     // Pin every archive chunk from before writing chunks until after all manifests are published
     // so split-backend GC (even with `min_age == 0`) cannot reclaim in-flight imported chunks.
+    let _publication = cas.guard_publication(&target_scope_id).await?;
     let _write_pin = crate::pins::WritePinGuard::acquire(
         &target_scope_id,
         chunk_payloads.iter().map(|c| c.hash.clone()),

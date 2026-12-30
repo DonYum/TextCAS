@@ -79,6 +79,9 @@ impl<C> CompressedChunkStore<C> {
 #[cfg(feature = "zstd")]
 #[async_trait::async_trait]
 impl<C: ChunkStore> ChunkStore for CompressedChunkStore<C> {
+    fn publication_lock_path(&self, scope: &str) -> Option<std::path::PathBuf> {
+        self.inner.publication_lock_path(scope)
+    }
     fn storage_identity(&self) -> Option<String> {
         self.inner.storage_identity()
     }
