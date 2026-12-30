@@ -2517,7 +2517,10 @@ fn compressed_chunk_read_and_reuse_errors() {
         assert_eq!(err["code"], code);
     };
     // Workspace builds can enable the dependency feature through feature unification.
-    if invoke(&get).status.success() {
+    let decoded = invoke(&get).status.success();
+    #[cfg(feature = "zstd")]
+    assert!(decoded, "a zstd-enabled CLI must read the compressed chunk");
+    if decoded {
         assert!(invoke(&["verify", "doc"]).status.success());
         encoded[9] ^= 1;
         replace(&encoded);
@@ -2525,7 +2528,6 @@ fn compressed_chunk_read_and_reuse_errors() {
             assert_error(args, 5, "integrity_error");
         }
     } else {
-        assert!(!cfg!(feature = "zstd"));
         assert_error(&get, 1, "feature_disabled");
         assert_error(&save, 1, "feature_disabled");
     }
