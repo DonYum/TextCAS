@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "textcas-bench"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+
+[dependencies]
+textcas-core = { path = "../crates/textcas-core" }
+textcas-store = { path = "../crates/textcas-store", features = ["postgres", "zstd"] }
+tokio = { version = "=1.38.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde_json = "=1.0.128"
+tempfile = "=3.10.1"
+criterion = { version = "=0.5.1", default-features = false }
+half = "=2.4.1"
+clap = "=4.5.4"
