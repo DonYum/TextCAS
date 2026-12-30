@@ -297,6 +297,245 @@ async fn fs_store_passes_full_contract_and_reopen() {
 }
 
 #[tokio::test]
+async fn fs_rejects_corrupted_chunk_reuse_and_manifest_tampering() {
+    let scope = "tenant-sec";
+    let doc = "recover";
+    let original = "a".repeat(300);
+
+    // 1. Same-length corruption & truncation prevent save_version from reusing corrupt chunk.
+    for (label, replacement) in [
+        ("same_len", "b".repeat(300).into_bytes()),
+        ("truncated", "a".repeat(100).into_bytes()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+
+        let r1 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r1.manifest.version, 1);
+
+        let chunk_hash = match &r1.manifest.entries[0] {
+            ManifestEntry::Chunk { hash, .. } => hash.clone(),
+            _ => panic!("expected chunk"),
+        };
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, scope);
+        let chunk_file = dir
+            .path()
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("chunks")
+            .join(&chunk_hash.as_str()[0..2])
+            .join(chunk_hash.as_str());
+        std::fs::write(&chunk_file, &replacement).unwrap();
+
+        let err = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await;
+        assert!(err.is_err(), "fs {}: save should reject corrupt chunk", label);
+        // History must still have only 1 version; corrupted chunk record preserved.
+        assert_eq!(cas.list_versions(scope, doc).await.unwrap().len(), 1);
+        assert_eq!(std::fs::read(&chunk_file).unwrap(), replacement);
+    }
+
+    // 2. Normal healthy reuse still works and reads back identically.
+    {
+        let dir = TempDir::new().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        cas.save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        let r2 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.manifest.version, 2);
+        assert_eq!(r2.chunks_written, 0);
+        assert_eq!(r2.chunks_reused, 1);
+        assert_eq!(cas.get_latest(scope, doc).await.unwrap().text, original);
+    }
+
+    // 3. Manifest key mismatch & invalid linear metadata rejected on verify/get/list/restore.
+    let mutations: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 6] = [
+        ("version_mismatch", Box::new(|v| v["version"] = serde_json::json!(3))),
+        ("scope_mismatch", Box::new(|v| v["scope_id"] = serde_json::json!("other-scope"))),
+        ("doc_mismatch", Box::new(|v| v["doc_id"] = serde_json::json!("other-doc"))),
+        ("parent_self_ref", Box::new(|v| v["parent_version"] = serde_json::json!(2))),
+        ("restore_future", Box::new(|v| v["restored_from"] = serde_json::json!(3))),
+        ("bad_created_at", Box::new(|v| v["created_at"] = serde_json::json!("bad-date"))),
+    ];
+
+    for (name, mutate) in mutations {
+        let dir = TempDir::new().unwrap();
+        let store = FsStore::open(dir.path()).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        cas.save_version(scope, "audit", "short v1\n", SaveOptions::default())
+            .await
+            .unwrap();
+        cas.save_version(scope, "audit", "short v2\n", SaveOptions::default())
+            .await
+            .unwrap();
+
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, scope);
+        let doc_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, "audit");
+        let v2_path = dir
+            .path()
+            .join("scopes")
+            .join(scope_hash.as_str())
+            .join("docs")
+            .join(doc_hash.as_str())
+            .join("v0000000002.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&v2_path).unwrap()).unwrap();
+        mutate(&mut json);
+        std::fs::write(&v2_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        assert!(cas.verify(scope, "audit", 2).await.is_err(), "fs verify {}", name);
+        assert!(cas.get_version(scope, "audit", 2).await.is_err(), "fs get {}", name);
+        assert!(cas.get_latest(scope, "audit").await.is_err(), "fs latest {}", name);
+        assert!(cas.list_versions(scope, "audit").await.is_err(), "fs list {}", name);
+        assert!(
+            cas.restore(scope, "audit", 2, SaveOptions::default()).await.is_err(),
+            "fs restore {}",
+            name
+        );
+        // Failed restore MUST NOT append v3.
+        let v3_path = v2_path.with_file_name("v0000000003.json");
+        assert!(!v3_path.exists(), "fs restore {} created v3", name);
+    }
+}
+
+#[tokio::test]
+async fn sqlite_rejects_corrupted_chunk_reuse_and_manifest_tampering() {
+    let scope = "tenant-sec";
+    let doc = "recover";
+    let original = "a".repeat(300);
+
+    // 1. Same-length corruption & truncation prevent save_version from reusing corrupt chunk.
+    for (label, replacement) in [
+        ("same_len", "b".repeat(300).into_bytes()),
+        ("truncated", "a".repeat(100).into_bytes()),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+
+        let r1 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        let chunk_hash = match &r1.manifest.entries[0] {
+            ManifestEntry::Chunk { hash, .. } => hash.clone(),
+            _ => panic!("expected chunk"),
+        };
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE chunks SET data = ?1 WHERE scope_id = ?2 AND hash = ?3",
+                rusqlite::params![&replacement, scope, chunk_hash.as_str()],
+            )
+            .unwrap();
+        }
+
+        let err = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await;
+        assert!(
+            err.is_err(),
+            "sqlite {}: save should reject corrupt chunk",
+            label
+        );
+        assert_eq!(cas.list_versions(scope, doc).await.unwrap().len(), 1);
+    }
+
+    // 2. Normal healthy reuse still works and reads back identically.
+    {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("healthy.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        cas.save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        let r2 = cas
+            .save_version(scope, doc, &original, SaveOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(r2.manifest.version, 2);
+        assert_eq!(r2.chunks_written, 0);
+        assert_eq!(r2.chunks_reused, 1);
+        assert_eq!(cas.get_latest(scope, doc).await.unwrap().text, original);
+    }
+
+    // 3. Manifest key mismatch & invalid linear metadata rejected on verify/get/list/restore.
+    let mutations: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 6] = [
+        ("version_mismatch", Box::new(|v| v["version"] = serde_json::json!(3))),
+        ("scope_mismatch", Box::new(|v| v["scope_id"] = serde_json::json!("other-scope"))),
+        ("doc_mismatch", Box::new(|v| v["doc_id"] = serde_json::json!("other-doc"))),
+        ("parent_self_ref", Box::new(|v| v["parent_version"] = serde_json::json!(2))),
+        ("restore_future", Box::new(|v| v["restored_from"] = serde_json::json!(3))),
+        ("bad_created_at", Box::new(|v| v["created_at"] = serde_json::json!("bad-date"))),
+    ];
+
+    for (name, mutate) in mutations {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("audit.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let cas = TextCas::new(store.clone(), store);
+        cas.save_version(scope, "audit", "short v1\n", SaveOptions::default())
+            .await
+            .unwrap();
+        cas.save_version(scope, "audit", "short v2\n", SaveOptions::default())
+            .await
+            .unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT manifest_json FROM manifests WHERE scope_id = ?1 AND doc_id = ?2 AND version = 2",
+                    rusqlite::params![scope, "audit"],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            mutate(&mut json);
+            conn.execute(
+                "UPDATE manifests SET manifest_json = ?1 WHERE scope_id = ?2 AND doc_id = ?3 AND version = 2",
+                rusqlite::params![serde_json::to_string(&json).unwrap(), scope, "audit"],
+            )
+            .unwrap();
+        }
+
+        assert!(cas.verify(scope, "audit", 2).await.is_err(), "sqlite verify {}", name);
+        assert!(cas.get_version(scope, "audit", 2).await.is_err(), "sqlite get {}", name);
+        assert!(cas.get_latest(scope, "audit").await.is_err(), "sqlite latest {}", name);
+        assert!(cas.list_versions(scope, "audit").await.is_err(), "sqlite list {}", name);
+        assert!(
+            cas.restore(scope, "audit", 2, SaveOptions::default()).await.is_err(),
+            "sqlite restore {}",
+            name
+        );
+
+        let count: i64 = {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.query_row(
+                "SELECT COUNT(*) FROM manifests WHERE scope_id = ?1 AND doc_id = ?2",
+                rusqlite::params![scope, "audit"],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count, 2, "sqlite restore {} should not append v3", name);
+    }
+}
+
+#[tokio::test]
 async fn sqlite_store_passes_full_contract_and_reopen() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("textcas.db");

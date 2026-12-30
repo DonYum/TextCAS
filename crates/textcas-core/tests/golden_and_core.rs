@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use textcas_core::{
     chunk_text, execute_diff, format_unified_diff, hash_str, plan_diff, reconstruct_text,
-    required_chunk_hashes, verify_manifest_integrity, ChunkConfig, ChunkHash, ChunkStrategy,
-    CoreError, DiffLineKind, HashAlg, Manifest, ManifestEntry, SCHEMA_VERSION,
+    required_chunk_hashes, validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig,
+    ChunkHash, ChunkStrategy, CoreError, DiffLineKind, HashAlg, Manifest, ManifestEntry,
+    SCHEMA_VERSION,
 };
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +17,13 @@ struct GoldenFile {
     reconstruct_vectors: Vec<ReconstructVector>,
     diff_vectors: Vec<DiffVector>,
     reserved_tree_vector: ReservedTreeVector,
+    invalid_vectors: Vec<InvalidVector>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InvalidVector {
+    name: String,
+    manifest: Manifest,
 }
 
 #[derive(Debug, Deserialize)]
@@ -304,4 +312,75 @@ fn detects_tampered_chunk_and_cross_threshold_identical_diff() {
         hash_str(HashAlg::Sha256, "").as_str(),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
+}
+
+#[test]
+fn golden_invalid_vectors_identity_and_timestamp_validation() {
+    let golden = load_golden_vectors();
+    assert!(!golden.invalid_vectors.is_empty());
+
+    for vec in &golden.invalid_vectors {
+        assert!(
+            vec.manifest.validate_structure().is_err(),
+            "expected invalid vector '{}' to fail validate_structure()",
+            vec.name
+        );
+    }
+
+    // Optional parent_version omitted on v2 remains valid for schema compatibility.
+    let base = &golden.reconstruct_vectors[1].manifest;
+    let mut v2_omitted_parent = base.clone();
+    v2_omitted_parent.version = 2;
+    v2_omitted_parent.parent_version = None;
+    assert!(v2_omitted_parent.validate_structure().is_ok());
+
+    // v1 cannot carry parent_version or restored_from.
+    let mut v1_with_parent = base.clone();
+    v1_with_parent.parent_version = Some(1);
+    assert!(matches!(
+        v1_with_parent.validate_structure(),
+        Err(CoreError::InvalidParentVersion {
+            version: 1,
+            parent_version: 1
+        })
+    ));
+    let mut v1_with_restore = base.clone();
+    v1_with_restore.restored_from = Some(1);
+    assert!(matches!(
+        v1_with_restore.validate_structure(),
+        Err(CoreError::InvalidRestoredFrom {
+            version: 1,
+            restored_from: 1
+        })
+    ));
+
+    // Identity mismatch detection.
+    assert!(matches!(
+        base.validate_identity("wrong-scope", &base.doc_id, Some(base.version)),
+        Err(CoreError::ManifestIdentityMismatch {
+            field: "scope_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        base.validate_identity(&base.scope_id, "wrong-doc", Some(base.version)),
+        Err(CoreError::ManifestIdentityMismatch {
+            field: "doc_id",
+            ..
+        })
+    ));
+    assert!(matches!(
+        base.validate_identity(&base.scope_id, &base.doc_id, Some(99)),
+        Err(CoreError::ManifestIdentityMismatch {
+            field: "version",
+            ..
+        })
+    ));
+
+    // Timestamp validation edge cases.
+    assert!(validate_rfc3339_timestamp("2024-02-29T23:59:59Z").is_ok());
+    assert!(validate_rfc3339_timestamp("2026-12-30T09:00:00.123456+08:00").is_ok());
+    assert!(validate_rfc3339_timestamp("2023-02-29T00:00:00Z").is_err());
+    assert!(validate_rfc3339_timestamp("2026-13-01T00:00:00Z").is_err());
+    assert!(validate_rfc3339_timestamp("bad-date").is_err());
 }

@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use textcas_core::{
-    hash_bytes, hash_str, validate_identifier, ChunkHash, ChunkPayload, CoreError, HashAlg,
-    Manifest, VersionSummary, SCHEMA_VERSION,
+    hash_str, validate_identifier, verify_chunk, ChunkHash, ChunkPayload, HashAlg, Manifest,
+    VersionSummary, SCHEMA_VERSION,
 };
 
 use crate::error::StoreError;
@@ -137,23 +137,48 @@ impl ChunkStore for FsStore {
 
         tokio::task::spawn_blocking(move || {
             for chunk in &payloads {
-                let actual = hash_bytes(HashAlg::Sha256, &chunk.bytes);
-                if actual != chunk.hash {
-                    return Err(StoreError::from(CoreError::HashMismatch {
-                        expected: chunk.hash.clone(),
-                        actual,
-                    }));
+                let _ = verify_chunk(
+                    HashAlg::Sha256,
+                    &chunk.hash,
+                    chunk.bytes.len() as u64,
+                    &chunk.bytes,
+                )?;
+            }
+
+            // First pass: verify any pre-existing chunks on disk before writing new ones.
+            let mut to_write = Vec::new();
+            for chunk in &payloads {
+                let target = this.chunk_path(&scope, &chunk.hash);
+                match fs::read(&target) {
+                    Ok(existing) => {
+                        let _ = verify_chunk(
+                            HashAlg::Sha256,
+                            &chunk.hash,
+                            chunk.bytes.len() as u64,
+                            &existing,
+                        )?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        to_write.push((chunk, target));
+                    }
+                    Err(e) => return Err(StoreError::Io(e)),
                 }
             }
 
+            // Second pass: atomically create missing chunks; if a concurrent writer created
+            // the file first, verify the surviving file's integrity before treating as reused.
             let mut inserted = 0usize;
-            for chunk in &payloads {
-                let target = this.chunk_path(&scope, &chunk.hash);
-                if target.exists() {
-                    continue;
-                }
+            for (chunk, target) in to_write {
                 if atomic_create_immutable(&target, &chunk.bytes)? {
                     inserted += 1;
+                } else {
+                    let existing = fs::read(&target)?;
+                    let _ = verify_chunk(
+                        HashAlg::Sha256,
+                        &chunk.hash,
+                        chunk.bytes.len() as u64,
+                        &existing,
+                    )?;
                 }
             }
             Ok(inserted)
@@ -267,9 +292,13 @@ impl ManifestStore for FsStore {
             return Ok(None);
         }
         let path = self.manifest_path(scope_id, doc_id, version);
+        let expected_scope = scope_id.to_string();
+        let expected_doc = doc_id.to_string();
         tokio::task::spawn_blocking(move || match fs::read(&path) {
             Ok(bytes) => {
                 let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                manifest.validate_structure()?;
+                manifest.validate_identity(&expected_scope, &expected_doc, Some(version))?;
                 Ok(Some(manifest))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -298,6 +327,8 @@ impl ManifestStore for FsStore {
             let path = this.manifest_path(&scope, &doc, latest);
             let bytes = fs::read(&path)?;
             let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            manifest.validate_structure()?;
+            manifest.validate_identity(&scope, &doc, Some(latest))?;
             Ok(Some(manifest))
         })
         .await
@@ -322,6 +353,8 @@ impl ManifestStore for FsStore {
                 let path = this.manifest_path(&scope, &doc, v);
                 let bytes = fs::read(&path)?;
                 let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                manifest.validate_structure()?;
+                manifest.validate_identity(&scope, &doc, Some(v))?;
                 summaries.push(manifest.summary());
             }
             Ok(summaries)

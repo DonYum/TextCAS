@@ -4,10 +4,10 @@ This directory is the language-neutral single source of truth (SSOT) for **TextC
 
 ## 1. Core Concepts & Scope Isolation
 
-- **`scope_id`**: Non-empty UTF-8 tenant / workspace isolation boundary (1–256 bytes, no NUL `\0`).
-- **`doc_id`**: Non-empty UTF-8 object identifier unique within a `scope_id` (1–256 bytes, no NUL `\0`).
+- **`scope_id`**: Non-empty UTF-8 tenant / workspace isolation boundary (1–256 UTF-8 bytes, no NUL `\u0000`). Note: JSON Schema `maxLength: 256` bounds Unicode code points, so implementations MUST additionally enforce the 256 UTF-8 byte cap at runtime (see `invalid_vectors` in `spec/vectors/v1-golden-vectors.json`).
+- **`doc_id`**: Non-empty UTF-8 object identifier unique within a `scope_id` (1–256 UTF-8 bytes, no NUL `\u0000`; same runtime UTF-8 byte cap applies).
 - **`version`**: Monotonically increasing 64-bit positive integer (`1, 2, 3, ...`) per `(scope_id, doc_id)`.
-- **Scoped Chunk Key**: All chunk storage and retrieval MUST be keyed by `(scope_id, hash)`. Cross-scope bare-hash reads are forbidden so one tenant can never probe or read another tenant's chunks.
+- **Scoped Chunk Key**: All chunk storage and retrieval MUST be keyed by `(scope_id, hash)`. Cross-scope bare-hash reads are forbidden so one tenant can never probe or read another tenant's chunks. Before reusing an already-stored chunk on write, stores MUST verify its stored bytes against `(hash, size)` and reject the write without appending a manifest if corruption is detected.
 
 ## 2. Hashing Rules
 
@@ -66,6 +66,11 @@ See `manifest.schema.json` for the formal JSON Schema (Draft 2020-12).
 1. Concatenating the UTF-8 text of every entry in `entries` in order MUST produce a string whose byte length equals `total_bytes` and whose hash equals `content_hash`.
 2. For every `chunk` entry, the loaded chunk bytes MUST be valid UTF-8, have `bytes.len() == entry.size`, and satisfy `hash(bytes) == entry.hash`.
 3. Literal placeholder-like strings inside document text (such as `<<3324b119791196463aed7b77e50426cb>>`) are treated purely as ordinary text and MUST never be interpreted as chunk references.
+4. Readers and verifiers MUST validate manifest identity and linear v0.1 metadata invariants:
+   - `manifest.scope_id`, `manifest.doc_id`, and `manifest.version` MUST match the storage key / queried identity.
+   - `created_at` MUST be a valid RFC 3339 date-time string.
+   - On `v1`, `parent_version` and `restored_from` MUST be `null` (or omitted).
+   - On `v > 1`, if `parent_version` is present it MUST equal `version - 1` (v0.1 linear chain); if `restored_from` is present it MUST satisfy `1 <= restored_from < version`.
 
 ## 5. Chunking Policy (Write-Side Heuristic)
 

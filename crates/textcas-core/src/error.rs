@@ -20,6 +20,22 @@ pub enum CoreError {
     #[error("invalid version number: {0} (must be >= 1)")]
     InvalidVersion(u64),
 
+    #[error("invalid parent_version {parent_version} for version {version} (expected version - 1, or null for v1)")]
+    InvalidParentVersion { version: u64, parent_version: u64 },
+
+    #[error("invalid restored_from {restored_from} for version {version} (must satisfy 1 <= restored_from < version)")]
+    InvalidRestoredFrom { version: u64, restored_from: u64 },
+
+    #[error("invalid RFC 3339 timestamp: '{0}'")]
+    InvalidTimestamp(String),
+
+    #[error("manifest {field} mismatch: expected '{expected}', got '{actual}'")]
+    ManifestIdentityMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
+
     #[error("missing required chunk: {hash}")]
     MissingChunk { hash: ChunkHash },
 

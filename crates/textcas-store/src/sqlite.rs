@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use textcas_core::{
-    hash_bytes, validate_identifier, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
+    validate_identifier, verify_chunk, ChunkHash, ChunkPayload, CoreError, HashAlg, Manifest,
     VersionSummary, SCHEMA_VERSION,
 };
 
@@ -104,13 +104,12 @@ impl ChunkStore for SqliteStore {
 
         tokio::task::spawn_blocking(move || {
             for chunk in &payloads {
-                let actual = hash_bytes(HashAlg::Sha256, &chunk.bytes);
-                if actual != chunk.hash {
-                    return Err(StoreError::from(CoreError::HashMismatch {
-                        expected: chunk.hash.clone(),
-                        actual,
-                    }));
-                }
+                let _ = verify_chunk(
+                    HashAlg::Sha256,
+                    &chunk.hash,
+                    chunk.bytes.len() as u64,
+                    &chunk.bytes,
+                )?;
             }
 
             let mut guard = conn
@@ -122,23 +121,51 @@ impl ChunkStore for SqliteStore {
             let now = utc_now_rfc3339();
             let mut inserted = 0usize;
             {
-                let mut stmt = tx
+                let mut insert_stmt = tx
                     .prepare_cached(
                         "INSERT OR IGNORE INTO chunks (scope_id, hash, size, data, created_at) \
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                     )
                     .map_err(sqlite_err)?;
+                let mut select_stmt = tx
+                    .prepare_cached(
+                        "SELECT size, data FROM chunks WHERE scope_id = ?1 AND hash = ?2",
+                    )
+                    .map_err(sqlite_err)?;
                 for chunk in &payloads {
-                    let changed = stmt
+                    let expected_size = chunk.bytes.len() as u64;
+                    let changed = insert_stmt
                         .execute(params![
                             &scope,
                             chunk.hash.as_str(),
-                            chunk.bytes.len() as i64,
+                            expected_size as i64,
                             &chunk.bytes,
                             &now,
                         ])
                         .map_err(sqlite_err)?;
-                    inserted += changed;
+                    if changed == 0 {
+                        // Existing chunk (or concurrent insert): verify stored payload before reuse.
+                        let (stored_size, stored_data): (i64, Vec<u8>) = select_stmt
+                            .query_row(params![&scope, chunk.hash.as_str()], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })
+                            .map_err(sqlite_err)?;
+                        if stored_size < 0 || (stored_size as u64) != expected_size {
+                            return Err(StoreError::from(CoreError::SizeMismatch {
+                                hash: chunk.hash.clone(),
+                                expected: expected_size,
+                                actual: stored_size.max(0) as u64,
+                            }));
+                        }
+                        let _ = verify_chunk(
+                            HashAlg::Sha256,
+                            &chunk.hash,
+                            expected_size,
+                            &stored_data,
+                        )?;
+                    } else {
+                        inserted += changed;
+                    }
                 }
             }
             tx.commit().map_err(sqlite_err)?;
@@ -336,7 +363,12 @@ impl ManifestStore for SqliteStore {
                 .optional()
                 .map_err(sqlite_err)?;
             match json {
-                Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+                Some(raw) => {
+                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc, Some(version))?;
+                    Ok(Some(manifest))
+                }
                 None => Ok(None),
             }
         })
@@ -359,18 +391,26 @@ impl ManifestStore for SqliteStore {
             let guard = conn
                 .lock()
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
-            let json: Option<String> = guard
+            let row: Option<(i64, String)> = guard
                 .query_row(
-                    "SELECT manifest_json FROM manifests \
+                    "SELECT version, manifest_json FROM manifests \
                      WHERE scope_id = ?1 AND doc_id = ?2 \
                      ORDER BY version DESC LIMIT 1",
                     params![&scope, &doc],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(sqlite_err)?;
-            match json {
-                Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            match row {
+                Some((row_version, raw)) => {
+                    if row_version < 1 {
+                        return Err(StoreError::from(CoreError::InvalidVersion(0)));
+                    }
+                    let manifest: Manifest = serde_json::from_str(&raw)?;
+                    manifest.validate_structure()?;
+                    manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
+                    Ok(Some(manifest))
+                }
                 None => Ok(None),
             }
         })
@@ -395,19 +435,26 @@ impl ManifestStore for SqliteStore {
                 .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
             let mut stmt = guard
                 .prepare(
-                    "SELECT manifest_json FROM manifests \
+                    "SELECT version, manifest_json FROM manifests \
                      WHERE scope_id = ?1 AND doc_id = ?2 \
                      ORDER BY version ASC",
                 )
                 .map_err(sqlite_err)?;
             let rows = stmt
-                .query_map(params![&scope, &doc], |row| row.get::<_, String>(0))
+                .query_map(params![&scope, &doc], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(sqlite_err)?;
 
             let mut summaries = Vec::new();
             for row in rows {
-                let raw = row.map_err(sqlite_err)?;
+                let (row_version, raw) = row.map_err(sqlite_err)?;
+                if row_version < 1 {
+                    return Err(StoreError::from(CoreError::InvalidVersion(0)));
+                }
                 let manifest: Manifest = serde_json::from_str(&raw)?;
+                manifest.validate_structure()?;
+                manifest.validate_identity(&scope, &doc, Some(row_version as u64))?;
                 summaries.push(manifest.summary());
             }
             Ok(summaries)
