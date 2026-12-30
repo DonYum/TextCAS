@@ -186,28 +186,30 @@ func myersRange(oldSlice, newSlice []string, os, oe, ns, ne int) []diffOp {
 	}
 
 	maxD := n + m
-	offset := maxD
-	v := make([]int, 2*maxD+1)
-	trace := make([][]int, 0, maxD+1)
+	// Row d stores only the d+1 reachable diagonals, indexed by (k+d)/2.
+	// Retain rows for backtracking, including the same tie break in both passes.
+	var trace [][]int
+	var prev []int
 
 	foundD := -1
 	for d := 0; d <= maxD; d++ {
-		snap := make([]int, len(v))
-		copy(snap, v)
-		trace = append(trace, snap)
-		for k := -d; k <= d; k += 2 {
+		row := make([]int, d+1)
+		for i := range row {
+			k := 2*i - d
 			var x int
-			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
-				x = v[offset+k+1]
-			} else {
-				x = v[offset+k-1] + 1
+			if d > 0 {
+				if i == 0 || (i < d && prev[i-1] < prev[i]) {
+					x = prev[i]
+				} else {
+					x = prev[i-1] + 1
+				}
 			}
 			y := x - k
 			for x < n && y < m && a[x] == b[y] {
 				x++
 				y++
 			}
-			v[offset+k] = x
+			row[i] = x
 			if x >= n && y >= m {
 				foundD = d
 				break
@@ -216,6 +218,8 @@ func myersRange(oldSlice, newSlice []string, os, oe, ns, ne int) []diffOp {
 		if foundD >= 0 {
 			break
 		}
+		trace = append(trace, row)
+		prev = row
 	}
 
 	// Backtrack edits.
@@ -227,15 +231,15 @@ func myersRange(oldSlice, newSlice []string, os, oe, ns, ne int) []diffOp {
 	var rev []step
 	x, y := n, m
 	for d := foundD; d > 0; d-- {
-		prevV := trace[d]
+		prevV := trace[d-1]
 		k := x - y
-		var prevK int
-		if k == -d || (k != d && prevV[offset+k-1] < prevV[offset+k+1]) {
-			prevK = k + 1
-		} else {
+		i := (k + d) / 2
+		prevK := k + 1
+		if i > 0 && (i == d || prevV[i-1] >= prevV[i]) {
 			prevK = k - 1
+			i--
 		}
-		prevX := prevV[offset+prevK]
+		prevX := prevV[i]
 		prevY := prevX - prevK
 		for x > prevX && y > prevY {
 			x--

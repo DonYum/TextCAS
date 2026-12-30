@@ -6,7 +6,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use similar::{capture_diff_slices, group_diff_ops, Algorithm, DiffOp};
 
-use crate::chunker::{chunk_text, ChunkConfig};
+use crate::chunker::{chunk_draft, ChunkConfig};
 use crate::error::CoreError;
 use crate::hash::{hash_str, ChunkHash, HashAlg};
 use crate::manifest::{Manifest, ManifestEntry};
@@ -262,7 +262,7 @@ pub fn plan_diff_against_text(
         });
     }
 
-    let draft_chunked = chunk_text(draft_text, chunk_config);
+    let (draft_chunked, nodes) = chunk_draft(draft_text, chunk_config);
 
     let mut plan = plan_entries(
         manifest.hash_alg,
@@ -301,23 +301,6 @@ pub fn plan_diff_against_text(
             .chain(&draft_chunked.entries)
             .any(ManifestEntry::is_tree)
     {
-        let mut nodes = HashMap::new();
-        if draft_chunked.entries.iter().any(ManifestEntry::is_tree) {
-            let mut bodies: HashMap<_, _> = draft_chunked
-                .chunks
-                .into_iter()
-                .map(|c| (c.hash, c.bytes))
-                .collect();
-            let mut pending = draft_chunked.entries.clone();
-            while let Some(entry) = pending.pop() {
-                if let ManifestEntry::Tree { ref hash, .. } = entry {
-                    if let Some(bytes) = bodies.remove(hash) {
-                        pending.extend(crate::tree::children(manifest.hash_alg, &entry, &bytes)?);
-                        nodes.insert(hash.clone(), bytes);
-                    }
-                }
-            }
-        }
         plan.trees = Some(Box::new(TreePlan {
             old: manifest.entries.clone(),
             new: draft_chunked.entries,

@@ -78,11 +78,11 @@ pub fn children(alg: HashAlg, entry: &Entry, bytes: &[u8]) -> Result<Vec<Entry>,
     Ok(node.entries)
 }
 
-pub(crate) fn build(
-    mut text: &str,
+pub(crate) fn build<'a>(
+    mut text: &'a str,
     limit: usize,
     alg: HashAlg,
-    store: &mut crate::chunker::Payloads,
+    store: &mut crate::chunker::Payloads<'a>,
 ) -> Entry {
     use fastcdc::v2020::{FastCDC, MAXIMUM_MAX, MAXIMUM_MIN};
     let max = limit.min(MAXIMUM_MAX as usize) as u32;
@@ -126,7 +126,7 @@ pub(crate) fn build(
                 )
                 .expect("scalar JSON fields");
                 let digest = hash_bytes_raw(alg, &node_buf);
-                let hash = store.intern(digest, &node_buf);
+                let hash = store.intern_node(digest, &node_buf);
                 Entry::Tree {
                     hash,
                     size,
