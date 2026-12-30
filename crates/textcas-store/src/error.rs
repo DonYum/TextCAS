@@ -18,11 +18,14 @@ pub enum StoreError {
         version: u64,
     },
 
-    #[error("version conflict: scope='{scope_id}', doc='{doc_id}', version={version} already exists")]
+    #[error(
+        "version conflict: scope='{scope_id}', doc='{doc_id}', expected_version={expected}, actual_version={actual}"
+    )]
     VersionConflict {
         scope_id: String,
         doc_id: String,
-        version: u64,
+        expected: u64,
+        actual: u64,
     },
 
     #[error("I/O error: {0}")]

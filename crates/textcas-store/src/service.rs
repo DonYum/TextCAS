@@ -9,15 +9,22 @@ use textcas_core::{
 
 use crate::error::StoreError;
 use crate::time::utc_now_rfc3339;
-use crate::traits::{ChunkStore, ManifestDraft, ManifestStore};
+use crate::traits::{normalize_chunks_for_write, ChunkStore, ManifestDraft, ManifestStore};
 
-/// Optional audit metadata supplied when saving or restoring a version.
+/// Optional audit metadata and concurrency controls supplied when saving or restoring a version.
 #[derive(Debug, Clone, Default)]
 pub struct SaveOptions {
     pub author: Option<String>,
     pub message: Option<String>,
     /// Override creation timestamp (RFC 3339 UTC). Defaults to current UTC wall clock.
     pub created_at: Option<String>,
+    /// Optimistic concurrency control: require the document's current latest version to equal
+    /// this value (`Some(0)` expects the document not to exist yet). `None` disables the check.
+    pub expected_version: Option<u64>,
+    /// When `true`, skip appending a new version if the latest version already has identical
+    /// content (`hash_alg`, `total_bytes`, `content_hash`), returning the existing latest
+    /// manifest with `unchanged = true`. Defaults to `false`.
+    pub skip_if_unchanged: bool,
 }
 
 /// Result of [`TextCas::save_version`].
@@ -26,6 +33,7 @@ pub struct SaveResult {
     pub manifest: Manifest,
     pub chunks_written: usize,
     pub chunks_reused: usize,
+    pub unchanged: bool,
 }
 
 /// Result of [`TextCas::get_version`] / [`TextCas::get_latest`].
@@ -84,11 +92,48 @@ where
         validate_rfc3339_timestamp(&created_at)?;
 
         let chunked = chunk_text(text, &self.chunk_config);
-        let unique_chunk_count = chunked.chunks.len();
-        let chunks_written = if chunked.chunks.is_empty() {
+
+        // Pre-check `expected_version` / `skip_if_unchanged` before writing chunks so obvious
+        // conflicts do not leave orphan chunks and unchanged saves avoid unnecessary chunk I/O.
+        // Both invariants are still enforced atomically inside `ManifestStore::append_manifest`.
+        if opts.expected_version.is_some() || opts.skip_if_unchanged {
+            let latest = self.manifests.get_latest_manifest(scope_id, doc_id).await?;
+            let actual = latest.as_ref().map(|m| m.version).unwrap_or(0);
+            if let Some(expected) = opts.expected_version {
+                if actual != expected {
+                    return Err(StoreError::VersionConflict {
+                        scope_id: scope_id.to_string(),
+                        doc_id: doc_id.to_string(),
+                        expected,
+                        actual,
+                    });
+                }
+            }
+            if opts.skip_if_unchanged {
+                if let Some(existing) = latest {
+                    existing.validate_structure()?;
+                    existing.validate_identity(scope_id, doc_id, None)?;
+                    if existing.hash_alg == self.chunk_config.hash_alg
+                        && existing.total_bytes == chunked.total_bytes
+                        && existing.content_hash == chunked.content_hash
+                    {
+                        return Ok(SaveResult {
+                            manifest: existing,
+                            chunks_written: 0,
+                            chunks_reused: 0,
+                            unchanged: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        let normalized_chunks = normalize_chunks_for_write(&chunked.chunks)?;
+        let unique_chunk_count = normalized_chunks.len();
+        let chunks_written = if normalized_chunks.is_empty() {
             0
         } else {
-            self.chunks.put_chunks(scope_id, &chunked.chunks).await?
+            self.chunks.put_chunks(scope_id, &normalized_chunks).await?
         };
         let chunks_reused = unique_chunk_count.saturating_sub(chunks_written);
 
@@ -103,14 +148,17 @@ where
             total_bytes: chunked.total_bytes,
             content_hash: chunked.content_hash,
             entries: chunked.entries,
+            expected_version: opts.expected_version,
+            skip_if_unchanged: opts.skip_if_unchanged,
         };
 
-        let manifest = self.manifests.append_manifest(draft).await?;
+        let appended = self.manifests.append_manifest(draft).await?;
 
         Ok(SaveResult {
-            manifest,
+            manifest: appended.manifest,
             chunks_written,
             chunks_reused,
+            unchanged: appended.unchanged,
         })
     }
 
@@ -261,9 +309,12 @@ where
             total_bytes: target.total_bytes,
             content_hash: target.content_hash,
             entries: target.entries,
+            expected_version: opts.expected_version,
+            skip_if_unchanged: false,
         };
 
-        self.manifests.append_manifest(draft).await
+        let appended = self.manifests.append_manifest(draft).await?;
+        Ok(appended.manifest)
     }
 
     /// Verify full structural and cryptographic integrity of a stored version.

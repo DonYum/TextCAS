@@ -46,6 +46,7 @@ fn exercise_cli_workflow(backend: &str, store_path: &str) {
     assert_eq!(j1["manifest"]["version"], 1);
     assert_eq!(j1["manifest"]["parent_version"], Value::Null);
     assert_eq!(j1["chunks_written"], 2);
+    assert_eq!(j1["unchanged"], false);
 
     // 2. Save v2
     let out = run_cli(&[
@@ -240,6 +241,234 @@ fn exercise_cli_workflow(backend: &str, store_path: &str) {
         "charter.md",
     ]);
     assert!(!out.status.success());
+
+    // 10. CLI --expected-version, --skip-if-unchanged, --json unchanged & conflict exit code 3
+    // 10a. Expecting v1 on non-existent doc fails with exit code 3 and structured conflict JSON.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v1,
+        "--expected-version",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let conflict_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(conflict_err["error"], "version_conflict");
+    assert_eq!(conflict_err["code"], 3);
+    assert_eq!(conflict_err["scope_id"], "team-a");
+    assert_eq!(conflict_err["doc_id"], "occ-cli.md");
+    assert_eq!(conflict_err["expected"], 1);
+    assert_eq!(conflict_err["actual"], 0);
+
+    // 10b. --expected-version 0 creates v1 with unchanged=false.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v1,
+        "--expected-version",
+        "0",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j_occ1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j_occ1["manifest"]["version"], 1);
+    assert_eq!(j_occ1["unchanged"], false);
+
+    // 10c. --expected-version 0 again conflicts with code 3 (actual=1) and does not append v2.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v2,
+        "--expected-version",
+        "0",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let conflict_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(conflict_err["error"], "version_conflict");
+    assert_eq!(conflict_err["expected"], 0);
+    assert_eq!(conflict_err["actual"], 1);
+
+    // 10d. --skip-if-unchanged with identical content returns v1, unchanged=true, chunks_written=0.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v1,
+        "--expected-version",
+        "1",
+        "--skip-if-unchanged",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j_skip: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j_skip["manifest"]["version"], 1);
+    assert_eq!(j_skip["unchanged"], true);
+    assert_eq!(j_skip["chunks_written"], 0);
+
+    // Human-readable output for --skip-if-unchanged mentions "unchanged".
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v1,
+        "--skip-if-unchanged",
+    ]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("unchanged "));
+
+    // 10e. Saving new content with --expected-version 1 --skip-if-unchanged creates v2.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v2,
+        "--expected-version",
+        "1",
+        "--skip-if-unchanged",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j_occ2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j_occ2["manifest"]["version"], 2);
+    assert_eq!(j_occ2["unchanged"], false);
+
+    // 10f. Stale --expected-version 1 with --skip-if-unchanged and matching v2 text still conflicts (code 3).
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "save",
+        "occ-cli.md",
+        "--text",
+        &v2,
+        "--expected-version",
+        "1",
+        "--skip-if-unchanged",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let conflict_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(conflict_err["expected"], 1);
+    assert_eq!(conflict_err["actual"], 2);
+
+    // 10g. restore with stale --expected-version 1 conflicts with code 3 and does not append v3.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "restore",
+        "occ-cli.md",
+        "1",
+        "--expected-version",
+        "1",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let conflict_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(conflict_err["error"], "version_conflict");
+    assert_eq!(conflict_err["expected"], 1);
+    assert_eq!(conflict_err["actual"], 2);
+
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "list",
+        "occ-cli.md",
+    ]);
+    assert!(out.status.success());
+    let list_occ: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list_occ.as_array().unwrap().len(), 2);
+
+    // 10h. restore with matching --expected-version 2 succeeds and creates v3.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "restore",
+        "occ-cli.md",
+        "1",
+        "--expected-version",
+        "2",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let j_restored: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j_restored["version"], 3);
+    assert_eq!(j_restored["parent_version"], 2);
+    assert_eq!(j_restored["restored_from"], 1);
+
+    // Non-JSON conflict also returns exit code 3.
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "restore",
+        "occ-cli.md",
+        "1",
+        "--expected-version",
+        "2",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("version conflict"));
 }
 
 #[test]

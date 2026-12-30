@@ -11,7 +11,9 @@ use textcas_core::{
 
 use crate::error::StoreError;
 use crate::time::utc_now_rfc3339;
-use crate::traits::{ChunkStore, ManifestDraft, ManifestStore};
+use crate::traits::{
+    normalize_chunks_for_write, AppendResult, ChunkStore, ManifestDraft, ManifestStore,
+};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS chunks (
@@ -71,13 +73,13 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(sqlite_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(sqlite_err)?;
         conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(sqlite_err)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(sqlite_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
         Ok(Self {
@@ -103,13 +105,9 @@ impl ChunkStore for SqliteStore {
         let payloads = chunks.to_vec();
 
         tokio::task::spawn_blocking(move || {
-            for chunk in &payloads {
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
-                    &chunk.bytes,
-                )?;
+            let payloads = normalize_chunks_for_write(&payloads)?;
+            if payloads.is_empty() {
+                return Ok(0);
             }
 
             let mut guard = conn
@@ -258,7 +256,7 @@ impl ChunkStore for SqliteStore {
 
 #[async_trait]
 impl ManifestStore for SqliteStore {
-    async fn append_manifest(&self, draft: ManifestDraft) -> Result<Manifest, StoreError> {
+    async fn append_manifest(&self, draft: ManifestDraft) -> Result<AppendResult, StoreError> {
         validate_identifier("scope_id", &draft.scope_id)?;
         validate_identifier("doc_id", &draft.doc_id)?;
 
@@ -271,16 +269,55 @@ impl ManifestStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(sqlite_err)?;
 
-            let latest: i64 = tx
+            let latest_row: Option<(i64, String)> = tx
                 .query_row(
-                    "SELECT COALESCE(MAX(version), 0) FROM manifests \
-                     WHERE scope_id = ?1 AND doc_id = ?2",
+                    "SELECT version, manifest_json FROM manifests \
+                     WHERE scope_id = ?1 AND doc_id = ?2 \
+                     ORDER BY version DESC LIMIT 1",
                     params![&draft.scope_id, &draft.doc_id],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
+                .optional()
                 .map_err(sqlite_err)?;
 
-            let latest_u64 = latest as u64;
+            let latest_u64 = match &latest_row {
+                Some((row_version, _)) => {
+                    if *row_version < 1 {
+                        return Err(StoreError::from(CoreError::InvalidVersion(0)));
+                    }
+                    *row_version as u64
+                }
+                None => 0,
+            };
+
+            if let Some(expected) = draft.expected_version {
+                if latest_u64 != expected {
+                    return Err(StoreError::VersionConflict {
+                        scope_id: draft.scope_id,
+                        doc_id: draft.doc_id,
+                        expected,
+                        actual: latest_u64,
+                    });
+                }
+            }
+
+            if draft.skip_if_unchanged {
+                if let Some((_, raw)) = latest_row {
+                    let existing: Manifest = serde_json::from_str(&raw)?;
+                    existing.validate_structure()?;
+                    existing.validate_identity(&draft.scope_id, &draft.doc_id, Some(latest_u64))?;
+                    if existing.hash_alg == draft.hash_alg
+                        && existing.total_bytes == draft.total_bytes
+                        && existing.content_hash == draft.content_hash
+                    {
+                        return Ok(AppendResult {
+                            manifest: existing,
+                            unchanged: true,
+                        });
+                    }
+                }
+            }
+
             let version = latest_u64 + 1;
             let parent_version = if latest_u64 == 0 {
                 None
@@ -328,7 +365,10 @@ impl ManifestStore for SqliteStore {
             .map_err(sqlite_err)?;
 
             tx.commit().map_err(sqlite_err)?;
-            Ok(manifest)
+            Ok(AppendResult {
+                manifest,
+                unchanged: false,
+            })
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
