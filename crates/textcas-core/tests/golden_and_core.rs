@@ -803,3 +803,224 @@ fn cross_chunk_modifications_context_folding_and_line_number_fallback() {
     assert_eq!(res_same.stats.loaded_chunks, 0);
     assert_eq!(res_same.stats.skipped_chunks, 3);
 }
+
+#[test]
+fn mid_line_boundary_indentation_resolves_full_line_or_falls_back_without_extra_chunk_io() {
+    let cfg = ChunkConfig::default();
+    let opts_u0 = DiffOptions {
+        context_lines: Some(0),
+        inline_diff: true,
+    };
+
+    // 1. Adding two leading spaces to line 3 ("a\n\nsame\n" -> "a\n\n  same\n"):
+    //    Markdown chunker splits after the two spaces, creating a mid-line boundary.
+    //    Since the following unchanged entry is inline (available without extra chunk I/O),
+    //    both version-to-version diff and draft diff must emit a full line-3 replacement.
+    let v1 = "a\n\nsame\n";
+    let v2 = "a\n\n  same\n";
+    let (m1, _) = make_manifest(1, v1, &cfg);
+    let (m2, _) = make_manifest(2, v2, &cfg);
+
+    let plan_v = plan_diff(&m1, &m2).unwrap();
+    let res_v = execute_diff_with_options(&m1, &m2, &plan_v, &HashMap::new(), &opts_u0).unwrap();
+    assert_eq!(res_v.hunks.len(), 1);
+    assert_eq!(res_v.hunks[0].old_start_line, Some(3));
+    assert_eq!(res_v.hunks[0].old_line_count, 1);
+    assert_eq!(res_v.hunks[0].new_start_line, Some(3));
+    assert_eq!(res_v.hunks[0].new_line_count, 1);
+    assert_eq!(res_v.hunks[0].old_byte_range, 3..8);
+    assert_eq!(res_v.hunks[0].new_byte_range, 3..10);
+    assert!(!res_v.hunks[0].ends_mid_line);
+    let unified_v = format_unified_diff(&res_v);
+    assert!(unified_v.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_v);
+    assert!(unified_v.contains("-same\n"), "got:\n{}", unified_v);
+    assert!(unified_v.contains("+{+  +}same\n"), "got:\n{}", unified_v);
+    assert!(
+        !unified_v.contains("No newline at end of file"),
+        "must not emit spurious No newline:\n{}",
+        unified_v
+    );
+
+    let plan_d = plan_diff_against_text(&m1, v2, &cfg).unwrap();
+    let res_d =
+        execute_diff_against_text(&m1, v2, &plan_d, &HashMap::new(), &opts_u0).unwrap();
+    assert_eq!(res_d.hunks[0].old_start_line, Some(3));
+    assert_eq!(res_d.hunks[0].new_start_line, Some(3));
+    let unified_d = format_unified_diff(&res_d);
+    assert!(unified_d.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_d);
+    assert!(unified_d.contains("-same\n"), "got:\n{}", unified_d);
+    assert!(unified_d.contains("+{+  +}same\n"), "got:\n{}", unified_d);
+    assert!(!unified_d.contains("No newline at end of file"));
+
+    // 2. Reverse direction: removing two leading spaces ("a\n\n  same\n" -> "a\n\nsame\n").
+    let plan_rev = plan_diff(&m2, &m1).unwrap();
+    let res_rev =
+        execute_diff_with_options(&m2, &m1, &plan_rev, &HashMap::new(), &opts_u0).unwrap();
+    let unified_rev = format_unified_diff(&res_rev);
+    assert!(unified_rev.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_rev);
+    assert!(unified_rev.contains("-[-  -]same\n"), "got:\n{}", unified_rev);
+    assert!(unified_rev.contains("+same\n"), "got:\n{}", unified_rev);
+    assert!(!unified_rev.contains("No newline at end of file"));
+
+    // 3. Leading mid-line boundary: indentation unchanged, word modified ("a\n\n  same\n" -> "a\n\n  diff\n").
+    let v3 = "a\n\n  diff\n";
+    let (m3, _) = make_manifest(3, v3, &cfg);
+    let plan_lead = plan_diff(&m2, &m3).unwrap();
+    let res_lead =
+        execute_diff_with_options(&m2, &m3, &plan_lead, &HashMap::new(), &opts_u0).unwrap();
+    let unified_lead = format_unified_diff(&res_lead);
+    assert!(unified_lead.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_lead);
+    assert!(unified_lead.contains("-  [-same-]\n"), "got:\n{}", unified_lead);
+    assert!(unified_lead.contains("+  {+diff+}\n"), "got:\n{}", unified_lead);
+
+    // 4. Unloaded unchanged Chunk after mid-line boundary (> 256 bytes paragraph on line 3):
+    //    - Version-to-version diff MUST NOT load the unchanged chunk, falls back to exact byte
+    //      coordinates, and avoids misleading @@ -2,0 +3,1 @@ or spurious "No newline".
+    //    - Draft diff ALSO loads 0 chunks, yet reconstructs full line 3 from draft_text!
+    let long_line = format!("{}\n", "超过内联阈值的中文长段落用于验证未变块零加载。".repeat(6));
+    let long_v1 = format!("a\n\n{}", long_line);
+    let long_v2 = format!("a\n\n  {}", long_line);
+    let (lm1, _) = make_manifest(1, &long_v1, &cfg);
+    let (lm2, _) = make_manifest(2, &long_v2, &cfg);
+
+    let lplan_v = plan_diff(&lm1, &lm2).unwrap();
+    assert_eq!(lplan_v.stats.skipped_chunks, 1);
+    assert!(lplan_v.required_hashes().is_empty());
+    let lres_v =
+        execute_diff_with_options(&lm1, &lm2, &lplan_v, &HashMap::new(), &opts_u0).unwrap();
+    assert_eq!(lres_v.stats.skipped_chunks, 1);
+    assert_eq!(lres_v.stats.loaded_chunks, 0);
+    assert_eq!(lres_v.hunks.len(), 1);
+    assert_eq!(lres_v.hunks[0].old_start_line, None);
+    assert_eq!(lres_v.hunks[0].new_start_line, None);
+    assert_eq!(lres_v.hunks[0].old_byte_range, 3..3);
+    assert_eq!(lres_v.hunks[0].new_byte_range, 3..5);
+    assert!(lres_v.hunks[0].ends_mid_line);
+    let lunified_v = format_unified_diff(&lres_v);
+    assert!(lunified_v.contains("@@ bytes -3..3 +3..5"), "got:\n{}", lunified_v);
+    assert!(!lunified_v.contains("@@ -2,0 +3,1 @@"), "got:\n{}", lunified_v);
+    assert!(
+        !lunified_v.contains("No newline at end of file"),
+        "got:\n{}",
+        lunified_v
+    );
+
+    let lplan_d = plan_diff_against_text(&lm1, &long_v2, &cfg).unwrap();
+    assert_eq!(lplan_d.stats.skipped_chunks, 1);
+    assert!(lplan_d.required_hashes().is_empty());
+    let lres_d =
+        execute_diff_against_text(&lm1, &long_v2, &lplan_d, &HashMap::new(), &opts_u0).unwrap();
+    assert_eq!(lres_d.stats.skipped_chunks, 1);
+    assert_eq!(lres_d.stats.loaded_chunks, 0);
+    assert_eq!(lres_d.hunks.len(), 1);
+    assert_eq!(lres_d.hunks[0].old_start_line, Some(3));
+    assert_eq!(lres_d.hunks[0].old_line_count, 1);
+    assert_eq!(lres_d.hunks[0].new_start_line, Some(3));
+    assert_eq!(lres_d.hunks[0].new_line_count, 1);
+    assert!(!lres_d.hunks[0].ends_mid_line);
+    let lunified_d = format_unified_diff(&lres_d);
+    assert!(lunified_d.contains("@@ -3,1 +3,1 @@"), "got:\n{}", lunified_d);
+    assert!(
+        !lunified_d.contains("No newline at end of file"),
+        "got:\n{}",
+        lunified_d
+    );
+}
+
+#[test]
+fn standalone_cr_and_crlf_line_endings_report_accurate_line_numbers() {
+    let cfg = ChunkConfig::default();
+
+    // Standalone CR separating "# h", blank line, and body, with trailing CR.
+    let cr_v1 = "# h\r\rold\r";
+    let cr_v2 = "# h\r\rnew\r";
+    let (m1, _) = make_manifest(1, cr_v1, &cfg);
+    let (m2, _) = make_manifest(2, cr_v2, &cfg);
+
+    for inline in [false, true] {
+        let opts = DiffOptions {
+            context_lines: Some(0),
+            inline_diff: inline,
+        };
+        let plan_v = plan_diff(&m1, &m2).unwrap();
+        let res_v = execute_diff_with_options(&m1, &m2, &plan_v, &HashMap::new(), &opts).unwrap();
+        assert_eq!(res_v.hunks.len(), 1);
+        assert_eq!(res_v.hunks[0].old_start_line, Some(3));
+        assert_eq!(res_v.hunks[0].old_line_count, 1);
+        assert_eq!(res_v.hunks[0].new_start_line, Some(3));
+        assert_eq!(res_v.hunks[0].new_line_count, 1);
+
+        let unified_v = format_unified_diff(&res_v);
+        assert!(unified_v.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_v);
+        assert!(
+            !unified_v.contains("No newline at end of file"),
+            "CR-terminated lines must not report No newline:\n{}",
+            unified_v
+        );
+        if inline {
+            assert!(unified_v.contains("-[-old-]"), "got:\n{}", unified_v);
+            assert!(unified_v.contains("+{+new+}"), "got:\n{}", unified_v);
+        } else {
+            assert!(unified_v.contains("-old"), "got:\n{}", unified_v);
+            assert!(unified_v.contains("+new"), "got:\n{}", unified_v);
+        }
+
+        let plan_d = plan_diff_against_text(&m1, cr_v2, &cfg).unwrap();
+        let res_d =
+            execute_diff_against_text(&m1, cr_v2, &plan_d, &HashMap::new(), &opts).unwrap();
+        assert_eq!(res_d.hunks[0].old_start_line, Some(3));
+        assert_eq!(res_d.hunks[0].new_start_line, Some(3));
+        let unified_d = format_unified_diff(&res_d);
+        assert!(unified_d.contains("@@ -3,1 +3,1 @@"), "got:\n{}", unified_d);
+        assert!(!unified_d.contains("No newline at end of file"));
+    }
+
+    // CRLF must count each "\r\n" as a single line break.
+    let crlf_v1 = "# h\r\n\r\nold\r\n";
+    let crlf_v2 = "# h\r\n\r\nnew\r\n";
+    let (cm1, _) = make_manifest(1, crlf_v1, &cfg);
+    let (cm2, _) = make_manifest(2, crlf_v2, &cfg);
+    let cplan = plan_diff(&cm1, &cm2).unwrap();
+    let cres = execute_diff_with_options(
+        &cm1,
+        &cm2,
+        &cplan,
+        &HashMap::new(),
+        &DiffOptions {
+            context_lines: Some(0),
+            inline_diff: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(cres.hunks[0].old_start_line, Some(3));
+    assert_eq!(cres.hunks[0].new_start_line, Some(3));
+    assert!(!format_unified_diff(&cres).contains("No newline at end of file"));
+}
+
+#[test]
+fn huge_context_radius_does_not_overflow_or_panic() {
+    let cfg = ChunkConfig::default();
+    let (m1, _) = make_manifest(1, "a\nold\n", &cfg);
+    let (m2, _) = make_manifest(2, "a\nnew\n", &cfg);
+
+    for radius in [usize::MAX, (usize::MAX / 2) + 1] {
+        let opts = DiffOptions {
+            context_lines: Some(radius),
+            inline_diff: true,
+        };
+        let plan_v = plan_diff(&m1, &m2).unwrap();
+        let res_v = execute_diff_with_options(&m1, &m2, &plan_v, &HashMap::new(), &opts).unwrap();
+        assert_eq!(res_v.hunks.len(), 1);
+        assert_eq!(res_v.hunks[0].old_start_line, Some(1));
+        assert_eq!(res_v.hunks[0].old_line_count, 2);
+        assert_eq!(res_v.hunks[0].new_start_line, Some(1));
+        assert_eq!(res_v.hunks[0].new_line_count, 2);
+
+        let plan_d = plan_diff_against_text(&m1, "a\nnew\n", &cfg).unwrap();
+        let res_d =
+            execute_diff_against_text(&m1, "a\nnew\n", &plan_d, &HashMap::new(), &opts).unwrap();
+        assert_eq!(res_d.hunks.len(), 1);
+        assert_eq!(res_d.hunks[0].old_start_line, Some(1));
+        assert_eq!(res_d.hunks[0].old_line_count, 2);
+    }
+}

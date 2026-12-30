@@ -1549,3 +1549,144 @@ fn env_vars_and_user_config_and_completions_work() {
         assert!(err["message"].as_str().unwrap().contains("--features postgres"));
     }
 }
+
+#[test]
+fn cli_e2e_diff_boundary_regressions_on_sqlite_and_fs() {
+    // Verify --strategy help text reflects both save and draft diff usage.
+    let help_out = run_cli(&["--help"]);
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8(help_out.stdout).unwrap();
+    assert!(
+        !help_text.contains("used only when saving"),
+        "help text should not claim --strategy is save-only:\n{}",
+        help_text
+    );
+    assert!(help_text.contains("draft"), "help text:\n{}", help_text);
+
+    let huge_u = ((usize::MAX / 2) + 1).to_string();
+
+    for backend in ["sqlite", "fs"] {
+        let dir = TempDir::new().unwrap();
+        let store_path = if backend == "sqlite" {
+            dir.path().join("reg.db")
+        } else {
+            dir.path().join("reg-fs")
+        };
+        let store_str = store_path.to_str().unwrap();
+
+        // 1. Mid-line indentation regression: "a\n\nsame\n" -> "a\n\n  same\n"
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "indent.md", "--text", "a\n\nsame\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "indent.md", "--text", "a\n\n  same\n",
+        ]).status.success());
+
+        for out in [
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff", "indent.md", "1", "2", "-U", "0",
+            ]),
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff-draft", "indent.md", "--version", "1", "--text", "a\n\n  same\n", "-U", "0",
+            ]),
+        ] {
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert!(s.contains("@@ -3,1 +3,1 @@"), "{}: got:\n{}", backend, s);
+            assert!(s.contains("-same\n"), "{}: got:\n{}", backend, s);
+            assert!(s.contains("+  same\n"), "{}: got:\n{}", backend, s);
+            assert!(!s.contains("No newline at end of file"), "{}: got:\n{}", backend, s);
+        }
+
+        // 1b. Mid-line indentation followed by a >256-byte chunk:
+        //     diff must NOT load the unchanged chunk and falls back to exact byte range;
+        //     diff-draft skips the chunk yet renders the complete line-3 replacement.
+        let long_line = format!("{}\n", "长段落内容用于验证半行边界未加载块时的行为。".repeat(6));
+        let long_v1 = format!("a\n\n{}", long_line);
+        let long_v2 = format!("a\n\n  {}", long_line);
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "indent-chunk.md", "--text", &long_v1,
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "indent-chunk.md", "--text", &long_v2,
+        ]).status.success());
+
+        let out_diff = run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "diff", "indent-chunk.md", "1", "2", "-U", "0",
+        ]);
+        assert!(out_diff.status.success());
+        let s_diff = String::from_utf8(out_diff.stdout).unwrap();
+        assert!(s_diff.contains("@@ bytes -3..3 +3..5"), "{}: got:\n{}", backend, s_diff);
+        assert!(s_diff.contains("skipped_chunks=1 | loaded_chunks=0"), "{}: got:\n{}", backend, s_diff);
+        assert!(!s_diff.contains("@@ -2,0 +3,1 @@"), "{}: got:\n{}", backend, s_diff);
+        assert!(!s_diff.contains("No newline at end of file"), "{}: got:\n{}", backend, s_diff);
+
+        let out_draft = run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "diff-draft", "indent-chunk.md", "--version", "1", "--text", &long_v2, "-U", "0",
+        ]);
+        assert!(out_draft.status.success());
+        let s_draft = String::from_utf8(out_draft.stdout).unwrap();
+        assert!(s_draft.contains("@@ -3,1 +3,1 @@"), "{}: got:\n{}", backend, s_draft);
+        assert!(s_draft.contains("skipped_chunks=1 | loaded_chunks=0"), "{}: got:\n{}", backend, s_draft);
+        assert!(!s_draft.contains("No newline at end of file"), "{}: got:\n{}", backend, s_draft);
+
+        // 2. Standalone CR regression: "# h\r\rold\r" -> "# h\r\rnew\r"
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "cr.md", "--text", "# h\r\rold\r",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "cr.md", "--text", "# h\r\rnew\r",
+        ]).status.success());
+
+        for out in [
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff", "cr.md", "1", "2", "-U", "0",
+            ]),
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff-draft", "cr.md", "--version", "1", "--text", "# h\r\rnew\r", "-U", "0",
+            ]),
+        ] {
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert!(s.contains("@@ -3,1 +3,1 @@"), "{}: got:\n{}", backend, s);
+            assert!(!s.contains("No newline at end of file"), "{}: got:\n{}", backend, s);
+        }
+
+        // 3. Large -U context radius must not panic/overflow.
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "huge-ctx.md", "--text", "a\nold\n",
+        ]).status.success());
+        assert!(run_cli(&[
+            "--backend", backend, "--store", store_str, "--scope", "reg",
+            "save", "huge-ctx.md", "--text", "a\nnew\n",
+        ]).status.success());
+
+        for out in [
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff", "huge-ctx.md", "1", "2", "-U", &huge_u,
+            ]),
+            run_cli(&[
+                "--backend", backend, "--store", store_str, "--scope", "reg",
+                "diff-draft", "huge-ctx.md", "--version", "1", "--text", "a\nnew\n", "-U", &huge_u,
+            ]),
+        ] {
+            assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+            let s = String::from_utf8(out.stdout).unwrap();
+            assert!(s.contains("@@ -1,2 +1,2 @@"), "{}: got:\n{}", backend, s);
+        }
+    }
+}
