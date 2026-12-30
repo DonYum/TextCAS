@@ -47,11 +47,37 @@ type DiffPlanStats struct {
 	ChangedSegments      int  `json:"changed_segments"`
 }
 
+type treePlan struct {
+	oldEntries []ManifestEntry
+	newEntries []ManifestEntry
+	isDraft    bool
+}
+
 // DiffPlan is the output of Stage-1 Sans-I/O diff planning (PlanDiff / PlanDiffAgainstText).
 type DiffPlan struct {
 	Segments       []PlanSegment `json:"segments"`
 	RequiredHashes []string      `json:"required_hashes"`
 	Stats          DiffPlanStats `json:"stats"`
+	trees          *treePlan
+}
+
+// MissingHashes returns the next batch of missing chunk or tree node hashes needed for Stage 2.
+// Supply cumulative verified bodies on each call until the returned slice is empty.
+func (p *DiffPlan) MissingHashes(alg HashAlg, bodies map[string][]byte) ([]string, error) {
+	if p.trees != nil {
+		res, err := p.trees.resolve(alg, p, bodies)
+		if err != nil {
+			return nil, err
+		}
+		return res.missing, nil
+	}
+	var missing []string
+	for _, h := range p.RequiredHashes {
+		if _, ok := bodies[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+	return missing, nil
 }
 
 // DiffOptions configures Stage-2 fine-grained diff execution.
@@ -126,7 +152,8 @@ type DiffResult struct {
 }
 
 // PlanDiff (Stage 1, zero I/O) aligns two manifests by entry content signature, skipping
-// unchanged entries and returning only the unique chunk hashes needed for Stage 2.
+// unchanged entries (including unchanged recursive trees) and returning only the unique chunk
+// or tree node hashes needed for Stage 2.
 func PlanDiff(oldM, newM *Manifest) (*DiffPlan, error) {
 	if err := oldM.ValidateStructure(); err != nil {
 		return nil, err
@@ -134,30 +161,36 @@ func PlanDiff(oldM, newM *Manifest) (*DiffPlan, error) {
 	if err := newM.ValidateStructure(); err != nil {
 		return nil, err
 	}
-	if err := oldM.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
-	}
-	if err := newM.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
-	}
 	if oldM.HashAlg != newM.HashAlg {
 		return nil, fmt.Errorf("%w: %s vs %s", ErrHashAlgorithmMismatch, oldM.HashAlg, newM.HashAlg)
 	}
-	return planEntries(
+	plan, err := planEntries(
 		oldM.HashAlg,
 		oldM.Entries, oldM.TotalBytes, oldM.ContentHash,
 		newM.Entries, newM.TotalBytes, newM.ContentHash,
 		true,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if !plan.Stats.IsIdentical && (hasTreeEntry(oldM.Entries) || hasTreeEntry(newM.Entries)) {
+		oldCopy := make([]ManifestEntry, len(oldM.Entries))
+		copy(oldCopy, oldM.Entries)
+		newCopy := make([]ManifestEntry, len(newM.Entries))
+		copy(newCopy, newM.Entries)
+		plan.trees = &treePlan{
+			oldEntries: oldCopy,
+			newEntries: newCopy,
+			isDraft:    false,
+		}
+	}
+	return plan, nil
 }
 
 // PlanDiffAgainstText (Stage 1, zero I/O) plans a two-stage diff between a stored Manifest
 // and unpersisted draftText without writing anything to storage.
 func PlanDiffAgainstText(manifest *Manifest, draftText string, cfg ChunkConfig) (*DiffPlan, error) {
 	if err := manifest.ValidateStructure(); err != nil {
-		return nil, err
-	}
-	if err := manifest.EnsureV01EntriesSupported(); err != nil {
 		return nil, err
 	}
 	alg := cfg.HashAlg
@@ -168,12 +201,294 @@ func PlanDiffAgainstText(manifest *Manifest, draftText string, cfg ChunkConfig) 
 		return nil, fmt.Errorf("%w: %s vs %s", ErrHashAlgorithmMismatch, manifest.HashAlg, alg)
 	}
 	draft := ChunkText(draftText, cfg)
-	return planEntries(
+	plan, err := planEntries(
 		manifest.HashAlg,
 		manifest.Entries, manifest.TotalBytes, manifest.ContentHash,
 		draft.Entries, draft.TotalBytes, draft.ContentHash,
 		false,
 	)
+	if err != nil {
+		return nil, err
+	}
+	if !plan.Stats.IsIdentical && (hasTreeEntry(manifest.Entries) || hasTreeEntry(draft.Entries)) {
+		oldCopy := make([]ManifestEntry, len(manifest.Entries))
+		copy(oldCopy, manifest.Entries)
+		newCopy := make([]ManifestEntry, len(draft.Entries))
+		copy(newCopy, draft.Entries)
+		plan.trees = &treePlan{
+			oldEntries: oldCopy,
+			newEntries: newCopy,
+			isDraft:    true,
+		}
+	}
+	return plan, nil
+}
+
+func hasTreeEntry(entries []ManifestEntry) bool {
+	for _, e := range entries {
+		if e.IsTree() {
+			return true
+		}
+	}
+	return false
+}
+
+type treeResolution struct {
+	missing    []string
+	oldEntries []ManifestEntry
+	newEntries []ManifestEntry
+	plan       *DiffPlan
+}
+
+func changedTreeDepth(entries []ManifestEntry, ranges []Range) uint32 {
+	var maxDepth uint32
+	for _, r := range ranges {
+		for _, e := range entries[r.Start:r.End] {
+			if e.Type == EntryTypeTree && e.Depth != nil && *e.Depth > maxDepth {
+				maxDepth = *e.Depth
+			}
+		}
+	}
+	return maxDepth
+}
+
+func expandTreesAtDepth(entries []ManifestEntry, ranges []Range, depth uint32, bodies map[string][]byte, alg HashAlg) ([]ManifestEntry, error) {
+	inChanged := make([]bool, len(entries))
+	for _, r := range ranges {
+		for i := r.Start; i < r.End; i++ {
+			inChanged[i] = true
+		}
+	}
+	next := make([]ManifestEntry, 0, len(entries))
+	for idx, entry := range entries {
+		if inChanged[idx] && entry.Type == EntryTypeTree && entry.Depth != nil && *entry.Depth == depth {
+			raw, ok := bodies[entry.Hash]
+			if !ok {
+				return nil, fmt.Errorf("%w: %s", ErrMissingChunk, entry.Hash)
+			}
+			children, err := TreeChildren(alg, entry, raw)
+			if err != nil {
+				return nil, err
+			}
+			next = append(next, children...)
+			continue
+		}
+		next = append(next, entry)
+	}
+	return next, nil
+}
+
+func (tp *treePlan) resolve(alg HashAlg, initial *DiffPlan, bodies map[string][]byte) (*treeResolution, error) {
+	oldEntries := make([]ManifestEntry, len(tp.oldEntries))
+	copy(oldEntries, tp.oldEntries)
+	newEntries := make([]ManifestEntry, len(tp.newEntries))
+	copy(newEntries, tp.newEntries)
+
+	loaded := make(map[string]struct{})
+	plan := &DiffPlan{
+		Segments:       append([]PlanSegment(nil), initial.Segments...),
+		RequiredHashes: append([]string(nil), initial.RequiredHashes...),
+		Stats:          initial.Stats,
+	}
+
+	for step := uint32(0); step <= MaxTreeDepth; step++ {
+		var leftRanges, rightRanges []Range
+		for _, seg := range plan.Segments {
+			if seg.Kind == PlanSegmentChanged {
+				if err := validateEntryRange("old", seg.OldEntryRange, len(oldEntries)); err != nil {
+					return nil, err
+				}
+				if err := validateEntryRange("new", seg.NewEntryRange, len(newEntries)); err != nil {
+					return nil, err
+				}
+				leftRanges = append(leftRanges, seg.OldEntryRange)
+				rightRanges = append(rightRanges, seg.NewEntryRange)
+			}
+		}
+
+		depth := changedTreeDepth(oldEntries, leftRanges)
+		if rd := changedTreeDepth(newEntries, rightRanges); rd > depth {
+			depth = rd
+		}
+
+		needed := make(map[string]struct{})
+		collectNeeded := func(entries []ManifestEntry, ranges []Range) {
+			for _, r := range ranges {
+				for _, entry := range entries[r.Start:r.End] {
+					if depth > 0 {
+						if entry.Type == EntryTypeTree && entry.Depth != nil && *entry.Depth == depth {
+							needed[entry.Hash] = struct{}{}
+						}
+					} else {
+						if entry.Type == EntryTypeChunk {
+							needed[entry.Hash] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		collectNeeded(oldEntries, leftRanges)
+		if !tp.isDraft {
+			collectNeeded(newEntries, rightRanges)
+		}
+
+		var missing []string
+		for h := range needed {
+			loaded[h] = struct{}{}
+			if _, ok := bodies[h]; !ok {
+				missing = append(missing, h)
+			}
+		}
+		sort.Strings(missing)
+
+		if depth == 0 || len(missing) > 0 {
+			req := make([]string, 0, len(loaded))
+			for h := range loaded {
+				req = append(req, h)
+			}
+			sort.Strings(req)
+			plan.RequiredHashes = req
+			plan.Stats.RequiredUniqueChunks = len(req)
+			return &treeResolution{
+				missing:    missing,
+				oldEntries: oldEntries,
+				newEntries: newEntries,
+				plan:       plan,
+			}, nil
+		}
+
+		var err error
+		oldEntries, err = expandTreesAtDepth(oldEntries, leftRanges, depth, bodies, alg)
+		if err != nil {
+			return nil, err
+		}
+		if !tp.isDraft {
+			newEntries, err = expandTreesAtDepth(newEntries, rightRanges, depth, bodies, alg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		plan, err = alignEntries(alg, oldEntries, newEntries, !tp.isDraft)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("%w: too many expansion levels", ErrInvalidTree)
+}
+
+func alignEntries(alg HashAlg, oldEntries, newEntries []ManifestEntry, collectNewChunks bool) (*DiffPlan, error) {
+	oldSigs, err := entrySignatures(alg, oldEntries)
+	if err != nil {
+		return nil, err
+	}
+	newSigs, err := entrySignatures(alg, newEntries)
+	if err != nil {
+		return nil, err
+	}
+	oldOffsets := computeEntryByteOffsets(oldEntries)
+	newOffsets := computeEntryByteOffsets(newEntries)
+
+	ops := diffSlicesPatience(oldSigs, newSigs)
+	segments := make([]PlanSegment, 0, len(ops))
+	reqSet := make(map[string]struct{})
+	unchangedEntries := 0
+	skippedChunks := 0
+	changedSegments := 0
+
+	for _, op := range ops {
+		switch op.kind {
+		case opEqual:
+			cnt := countChunkEntries(oldEntries[op.oldStart:op.oldEnd])
+			unchangedEntries += op.oldEnd - op.oldStart
+			skippedChunks += cnt
+			segments = append(segments, PlanSegment{
+				Kind:          PlanSegmentUnchanged,
+				OldEntryRange: Range{Start: op.oldStart, End: op.oldEnd},
+				NewEntryRange: Range{Start: op.newStart, End: op.newEnd},
+				OldByteRange:  ByteRange{Start: oldOffsets[op.oldStart], End: oldOffsets[op.oldEnd]},
+				NewByteRange:  ByteRange{Start: newOffsets[op.newStart], End: newOffsets[op.newEnd]},
+				SkippedChunks: cnt,
+			})
+		case opDelete:
+			collectChunkHashes(oldEntries[op.oldStart:op.oldEnd], reqSet)
+			changedSegments++
+			segments = append(segments, PlanSegment{
+				Kind:          PlanSegmentChanged,
+				OldEntryRange: Range{Start: op.oldStart, End: op.oldEnd},
+				NewEntryRange: Range{Start: op.newStart, End: op.newEnd},
+				OldByteRange:  ByteRange{Start: oldOffsets[op.oldStart], End: oldOffsets[op.oldEnd]},
+				NewByteRange:  ByteRange{Start: newOffsets[op.newStart], End: newOffsets[op.newEnd]},
+			})
+		case opInsert:
+			if collectNewChunks {
+				collectChunkHashes(newEntries[op.newStart:op.newEnd], reqSet)
+			}
+			changedSegments++
+			segments = append(segments, PlanSegment{
+				Kind:          PlanSegmentChanged,
+				OldEntryRange: Range{Start: op.oldStart, End: op.oldEnd},
+				NewEntryRange: Range{Start: op.newStart, End: op.newEnd},
+				OldByteRange:  ByteRange{Start: oldOffsets[op.oldStart], End: oldOffsets[op.oldEnd]},
+				NewByteRange:  ByteRange{Start: newOffsets[op.newStart], End: newOffsets[op.newEnd]},
+			})
+		case opReplace:
+			collectChunkHashes(oldEntries[op.oldStart:op.oldEnd], reqSet)
+			if collectNewChunks {
+				collectChunkHashes(newEntries[op.newStart:op.newEnd], reqSet)
+			}
+			changedSegments++
+			segments = append(segments, PlanSegment{
+				Kind:          PlanSegmentChanged,
+				OldEntryRange: Range{Start: op.oldStart, End: op.oldEnd},
+				NewEntryRange: Range{Start: op.newStart, End: op.newEnd},
+				OldByteRange:  ByteRange{Start: oldOffsets[op.oldStart], End: oldOffsets[op.oldEnd]},
+				NewByteRange:  ByteRange{Start: newOffsets[op.newStart], End: newOffsets[op.newEnd]},
+			})
+		}
+	}
+
+	requiredHashes := make([]string, 0, len(reqSet))
+	for h := range reqSet {
+		requiredHashes = append(requiredHashes, h)
+	}
+	sort.Strings(requiredHashes)
+
+	return &DiffPlan{
+		Segments:       segments,
+		RequiredHashes: requiredHashes,
+		Stats: DiffPlanStats{
+			IsIdentical:          changedSegments == 0,
+			UnchangedEntries:     unchangedEntries,
+			SkippedChunks:        skippedChunks,
+			RequiredUniqueChunks: len(requiredHashes),
+			ChangedSegments:      changedSegments,
+		},
+	}, nil
+}
+
+func projectEntryRanges(entries []ManifestEntry, hunks []DiffHunk, isOld bool) {
+	offsets := computeEntryByteOffsets(entries)
+	for i := range hunks {
+		var bytesRange ByteRange
+		if isOld {
+			bytesRange = hunks[i].OldByteRange
+		} else {
+			bytesRange = hunks[i].NewByteRange
+		}
+		start := sort.Search(len(offsets), func(j int) bool { return offsets[j] > bytesRange.Start })
+		if start > 0 {
+			start--
+		}
+		end := sort.Search(len(offsets), func(j int) bool { return offsets[j] >= bytesRange.End })
+		if end < start {
+			end = start
+		}
+		if isOld {
+			hunks[i].OldEntryRange = Range{Start: start, End: end}
+		} else {
+			hunks[i].NewEntryRange = Range{Start: start, End: end}
+		}
+	}
 }
 
 func planEntries(
@@ -317,14 +632,30 @@ func ExecuteDiffWithOptions(
 	if err := newM.ValidateStructure(); err != nil {
 		return nil, err
 	}
-	if err := oldM.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
-	}
-	if err := newM.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
-	}
 	if oldM.HashAlg != newM.HashAlg {
 		return nil, fmt.Errorf("%w: %s vs %s", ErrHashAlgorithmMismatch, oldM.HashAlg, newM.HashAlg)
+	}
+
+	effOld := oldM
+	effNew := newM
+	effPlan := plan
+	expandedTrees := false
+	if plan.trees != nil {
+		res, err := plan.trees.resolve(oldM.HashAlg, plan, chunks)
+		if err != nil {
+			return nil, err
+		}
+		if len(res.missing) > 0 {
+			return nil, fmt.Errorf("%w: %s", ErrMissingChunk, res.missing[0])
+		}
+		oCopy := *oldM
+		oCopy.Entries = res.oldEntries
+		nCopy := *newM
+		nCopy.Entries = res.newEntries
+		effOld = &oCopy
+		effNew = &nCopy
+		effPlan = res.plan
+		expandedTrees = true
 	}
 
 	var hunks []DiffHunk
@@ -335,18 +666,18 @@ func ExecuteDiffWithOptions(
 	baseOldNL := 0
 	baseNewNL := 0
 
-	for _, seg := range plan.Segments {
-		if err := validateEntryRange("old", seg.OldEntryRange, len(oldM.Entries)); err != nil {
+	for _, seg := range effPlan.Segments {
+		if err := validateEntryRange("old", seg.OldEntryRange, len(effOld.Entries)); err != nil {
 			return nil, err
 		}
-		if err := validateEntryRange("new", seg.NewEntryRange, len(newM.Entries)); err != nil {
+		if err := validateEntryRange("new", seg.NewEntryRange, len(effNew.Entries)); err != nil {
 			return nil, err
 		}
 
 		switch seg.Kind {
 		case PlanSegmentUnchanged:
 			if baseOldKnown || baseNewKnown {
-				n, known, err := countUnchangedPairNewlines(oldM, seg.OldEntryRange, newM, seg.NewEntryRange, chunks)
+				n, known, err := countUnchangedPairNewlines(effOld, seg.OldEntryRange, effNew, seg.NewEntryRange, chunks)
 				if err != nil {
 					return nil, err
 				}
@@ -363,11 +694,11 @@ func ExecuteDiffWithOptions(
 				}
 			}
 		case PlanSegmentChanged:
-			oldText, err := assembleSlice(oldM, seg.OldEntryRange, chunks)
+			oldText, err := assembleSlice(effOld, seg.OldEntryRange, chunks)
 			if err != nil {
 				return nil, err
 			}
-			newText, err := assembleSlice(newM, seg.NewEntryRange, chunks)
+			newText, err := assembleSlice(effNew, seg.NewEntryRange, chunks)
 			if err != nil {
 				return nil, err
 			}
@@ -403,6 +734,11 @@ func ExecuteDiffWithOptions(
 		}
 	}
 
+	if expandedTrees {
+		projectEntryRanges(oldM.Entries, hunks, true)
+		projectEntryRanges(newM.Entries, hunks, false)
+	}
+
 	newVer := newM.Version
 	return &DiffResult{
 		ScopeID:    newM.ScopeID,
@@ -412,8 +748,8 @@ func ExecuteDiffWithOptions(
 		Hunks:      hunks,
 		Stats: DiffStats{
 			IsIdentical:   len(hunks) == 0,
-			SkippedChunks: plan.Stats.SkippedChunks,
-			LoadedChunks:  len(plan.RequiredHashes),
+			SkippedChunks: effPlan.Stats.SkippedChunks,
+			LoadedChunks:  len(effPlan.RequiredHashes),
 			Hunks:         len(hunks),
 			AddedLines:    addedLines,
 			DeletedLines:  deletedLines,
@@ -433,8 +769,23 @@ func ExecuteDiffAgainstText(
 	if err := oldM.ValidateStructure(); err != nil {
 		return nil, err
 	}
-	if err := oldM.EnsureV01EntriesSupported(); err != nil {
-		return nil, err
+
+	effOld := oldM
+	effPlan := plan
+	expandedTrees := false
+	if plan.trees != nil {
+		res, err := plan.trees.resolve(oldM.HashAlg, plan, chunks)
+		if err != nil {
+			return nil, err
+		}
+		if len(res.missing) > 0 {
+			return nil, fmt.Errorf("%w: %s", ErrMissingChunk, res.missing[0])
+		}
+		oCopy := *oldM
+		oCopy.Entries = res.oldEntries
+		effOld = &oCopy
+		effPlan = res.plan
+		expandedTrees = true
 	}
 
 	var hunks []DiffHunk
@@ -443,8 +794,8 @@ func ExecuteDiffAgainstText(
 	baseOldNL := 0
 	baseNewNL := 0
 
-	for _, seg := range plan.Segments {
-		if err := validateEntryRange("old", seg.OldEntryRange, len(oldM.Entries)); err != nil {
+	for _, seg := range effPlan.Segments {
+		if err := validateEntryRange("old", seg.OldEntryRange, len(effOld.Entries)); err != nil {
 			return nil, err
 		}
 		switch seg.Kind {
@@ -457,7 +808,7 @@ func ExecuteDiffAgainstText(
 			baseOldNL += nl
 			baseNewNL += nl
 		case PlanSegmentChanged:
-			oldText, err := assembleSlice(oldM, seg.OldEntryRange, chunks)
+			oldText, err := assembleSlice(effOld, seg.OldEntryRange, chunks)
 			if err != nil {
 				return nil, err
 			}
@@ -485,6 +836,10 @@ func ExecuteDiffAgainstText(
 		}
 	}
 
+	if expandedTrees {
+		projectEntryRanges(oldM.Entries, hunks, true)
+	}
+
 	label := "draft"
 	return &DiffResult{
 		ScopeID:    oldM.ScopeID,
@@ -495,8 +850,8 @@ func ExecuteDiffAgainstText(
 		Hunks:      hunks,
 		Stats: DiffStats{
 			IsIdentical:   len(hunks) == 0,
-			SkippedChunks: plan.Stats.SkippedChunks,
-			LoadedChunks:  len(plan.RequiredHashes),
+			SkippedChunks: effPlan.Stats.SkippedChunks,
+			LoadedChunks:  len(effPlan.RequiredHashes),
 			Hunks:         len(hunks),
 			AddedLines:    addedLines,
 			DeletedLines:  deletedLines,
@@ -942,10 +1297,8 @@ func entrySignatures(alg HashAlg, entries []ManifestEntry) ([]string, error) {
 				return nil, err
 			}
 			sigs[i] = h
-		case EntryTypeChunk:
+		case EntryTypeChunk, EntryTypeTree:
 			sigs[i] = e.Hash
-		case EntryTypeTree:
-			return nil, fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
 		default:
 			return nil, fmt.Errorf("%w: %q", ErrUnsupportedEntryType, e.Type)
 		}
@@ -956,7 +1309,7 @@ func entrySignatures(alg HashAlg, entries []ManifestEntry) ([]string, error) {
 func countChunkEntries(entries []ManifestEntry) int {
 	n := 0
 	for _, e := range entries {
-		if e.Type == EntryTypeChunk {
+		if e.Type == EntryTypeChunk || e.Type == EntryTypeTree {
 			n++
 		}
 	}
@@ -965,7 +1318,7 @@ func countChunkEntries(entries []ManifestEntry) int {
 
 func collectChunkHashes(entries []ManifestEntry, out map[string]struct{}) {
 	for _, e := range entries {
-		if e.Type == EntryTypeChunk {
+		if e.Type == EntryTypeChunk || e.Type == EntryTypeTree {
 			out[e.Hash] = struct{}{}
 		}
 	}
@@ -992,25 +1345,9 @@ func sliceDraftText(draft string, r ByteRange) (string, error) {
 
 func assembleSlice(m *Manifest, r Range, chunks map[string][]byte) (string, error) {
 	var b strings.Builder
-	for _, entry := range m.Entries[r.Start:r.End] {
-		switch entry.Type {
-		case EntryTypeInline:
-			b.WriteString(entry.Text)
-		case EntryTypeChunk:
-			raw, ok := chunks[entry.Hash]
-			if !ok {
-				return "", fmt.Errorf("%w: %s", ErrMissingChunk, entry.Hash)
-			}
-			verified, err := VerifyChunk(m.HashAlg, entry.Hash, entry.Size, raw)
-			if err != nil {
-				return "", err
-			}
-			b.WriteString(verified)
-		case EntryTypeTree:
-			return "", fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
-		default:
-			return "", fmt.Errorf("%w: %q", ErrUnsupportedEntryType, entry.Type)
-		}
+	counts := reconstructCounts{unique: make(map[string]struct{})}
+	if err := appendEntries(m.HashAlg, m.Entries[r.Start:r.End], chunks, &b, &counts); err != nil {
+		return "", err
 	}
 	return b.String(), nil
 }
@@ -1045,7 +1382,10 @@ func countUnchangedPairNewlines(
 				total += strings.Count(verified, "\n")
 				continue
 			}
-			return 0, false, fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
+			if oe.Type == EntryTypeTree {
+				return 0, false, nil
+			}
+			return 0, false, fmt.Errorf("%w: %q", ErrUnsupportedEntryType, oe.Type)
 		}
 		return total, true, nil
 	}
@@ -1073,7 +1413,7 @@ func tryCountEntriesNewlines(m *Manifest, r Range, chunks map[string][]byte) (in
 			}
 			total += strings.Count(verified, "\n")
 		case EntryTypeTree:
-			return 0, false, fmt.Errorf("%w: 'tree'", ErrUnsupportedEntryType)
+			return 0, false, nil
 		}
 	}
 	return total, true, nil

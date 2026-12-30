@@ -7,9 +7,10 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "check:bundle": "node scripts/check-bundle.mjs",
+    "test:node-load": "node scripts/test-node-load.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "verify": "npm run build && npm run typecheck && npm run test && npm run check:bundle"
+    "verify": "npm run build && npm run typecheck && npm run test && npm run test:node-load && npm run check:bundle"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

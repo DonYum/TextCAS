@@ -299,3 +299,45 @@ describe("error handling and binary chunk inputs", () => {
     expect(["invalid_utf8", "hash_mismatch"]).toContain(err.code);
   });
 });
+
+interface TreeVectorFile {
+  text: string;
+  blobs: Record<string, string>;
+  cases: Array<{
+    name: string;
+    manifest: Manifest;
+    error: "hash" | "size" | "tree" | null;
+    overrides: Record<string, string>;
+  }>;
+}
+
+const treeVectors: TreeVectorFile = JSON.parse(
+  readFileSync(resolve(specVectorsDir, "v1-trees.json"), "utf8")
+);
+
+describe("spec/vectors/v1-trees.json", () => {
+  it("reconstructs valid nested_shared tree and rejects all 9 invalid tree cases", () => {
+    expect(treeVectors.cases).toHaveLength(10);
+    for (const tc of treeVectors.cases) {
+      const chunks: Record<string, string> = {
+        ...treeVectors.blobs,
+        ...tc.overrides,
+      };
+      if (tc.error === null) {
+        expect(reconstructText(tc.manifest, chunks), tc.name).toBe(treeVectors.text);
+        const report = verifyManifest(tc.manifest, chunks);
+        expect(report.unique_chunks_verified, tc.name).toBe(4);
+        expect(report.chunk_entries, tc.name).toBe(4);
+      } else {
+        const expectedCode =
+          tc.error === "hash"
+            ? "hash_mismatch"
+            : tc.error === "size"
+              ? "size_mismatch"
+              : "invalid_tree";
+        expectTextCasError(() => reconstructText(tc.manifest, chunks), expectedCode);
+        expectTextCasError(() => verifyManifest(tc.manifest, chunks), expectedCode);
+      }
+    }
+  });
+});

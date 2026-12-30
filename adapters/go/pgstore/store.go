@@ -12,6 +12,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	textcas "github.com/DonYum/TextCAS/adapters/go"
 )
@@ -446,6 +447,34 @@ func (t *TxStore) fetchManifest(ctx context.Context, scopeID, docID string, vers
 	return decodeManifest(ver, raw, scopeID, docID)
 }
 
+func (t *TxStore) resolveChunks(
+	ctx context.Context,
+	scopeID string,
+	next func(bodies map[string][]byte) ([]string, error),
+) (map[string][]byte, error) {
+	bodies := make(map[string][]byte)
+	for {
+		keys, err := next(bodies)
+		if err != nil {
+			return nil, err
+		}
+		if len(keys) == 0 {
+			return bodies, nil
+		}
+		fetched, err := t.GetChunks(ctx, scopeID, keys)
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range keys {
+			v, ok := fetched[k]
+			if !ok {
+				return nil, fmt.Errorf("%w: %s", textcas.ErrMissingChunk, k)
+			}
+			bodies[k] = v
+		}
+	}
+}
+
 func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next int64) (*textcas.Manifest, error) {
 	var parent *uint64
 	var parentArg any
@@ -466,12 +495,10 @@ func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next 
 	if err := validateNoJSONBNUL(m); err != nil {
 		return nil, err
 	}
-	// Verify all referenced chunks in a fresh statement within the transaction before publishing.
-	hashes, err := textcas.RequiredChunkHashes(m)
-	if err != nil {
-		return nil, err
-	}
-	chunks, err := t.GetChunks(ctx, m.ScopeID, hashes)
+	// Verify all referenced chunks and recursive tree nodes in a fresh statement before publishing.
+	chunks, err := t.resolveChunks(ctx, m.ScopeID, func(bodies map[string][]byte) ([]string, error) {
+		return textcas.MissingChunks(m, bodies)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -504,13 +531,33 @@ func (t *TxStore) insertManifest(ctx context.Context, m *textcas.Manifest, next 
 
 // SaveVersion chunks text and atomically writes chunks + Schema 1 manifest inside the transaction.
 func (t *TxStore) SaveVersion(ctx context.Context, scopeID, docID, text string, opts SaveOptions) (*SaveResult, error) {
+	if !utf8.ValidString(text) {
+		return nil, fmt.Errorf("%w: document text is not valid UTF-8", textcas.ErrInvalidUTF8)
+	}
 	if err := checkNoNUL(text); err != nil {
 		return nil, err
 	}
+	if opts.Author != nil && !utf8.ValidString(*opts.Author) {
+		return nil, fmt.Errorf("%w: author is not valid UTF-8", textcas.ErrInvalidUTF8)
+	}
+	if opts.Message != nil && !utf8.ValidString(*opts.Message) {
+		return nil, fmt.Errorf("%w: message is not valid UTF-8", textcas.ErrInvalidUTF8)
+	}
+
 	cfg := textcas.DefaultChunkConfig()
 	if opts.ChunkConfig != nil {
 		cfg = *opts.ChunkConfig
 	}
+	if cfg.HashAlg == "" {
+		cfg.HashAlg = textcas.HashAlgSHA256
+	}
+	if cfg.Strategy == "" {
+		cfg.Strategy = textcas.StrategyMarkdown
+	}
+	if cfg.HashAlg != textcas.HashAlgSHA256 {
+		return nil, fmt.Errorf("%w: %q", textcas.ErrUnsupportedHashAlg, cfg.HashAlg)
+	}
+
 	chunked := textcas.ChunkText(text, cfg)
 	createdAt := opts.CreatedAt
 	if createdAt == "" {
@@ -530,11 +577,9 @@ func (t *TxStore) SaveVersion(ctx context.Context, scopeID, docID, text string, 
 			latest.HashAlg == cfg.HashAlg &&
 			latest.TotalBytes == chunked.TotalBytes &&
 			latest.ContentHash == chunked.ContentHash {
-			keys, err := textcas.RequiredChunkHashes(latest)
-			if err != nil {
-				return nil, err
-			}
-			stored, err := t.GetChunks(ctx, scopeID, keys)
+			stored, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+				return textcas.MissingChunks(latest, bodies)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -554,13 +599,9 @@ func (t *TxStore) SaveVersion(ctx context.Context, scopeID, docID, text string, 
 	if err != nil {
 		return nil, err
 	}
-	alg := cfg.HashAlg
-	if alg == "" {
-		alg = textcas.HashAlgSHA256
-	}
 	m := &textcas.Manifest{
 		Schema:      textcas.SchemaVersion,
-		HashAlg:     alg,
+		HashAlg:     cfg.HashAlg,
 		ScopeID:     scopeID,
 		DocID:       docID,
 		CreatedAt:   createdAt,
@@ -640,11 +681,9 @@ func (t *TxStore) GetVersion(ctx context.Context, scopeID, docID string, version
 	if m == nil {
 		return "", nil, &VersionNotFoundError{ScopeID: scopeID, DocID: docID, Version: version}
 	}
-	hashes, err := textcas.RequiredChunkHashes(m)
-	if err != nil {
-		return "", nil, err
-	}
-	chunks, err := t.GetChunks(ctx, scopeID, hashes)
+	chunks, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+		return textcas.MissingChunks(m, bodies)
+	})
 	if err != nil {
 		return "", nil, err
 	}
@@ -664,11 +703,9 @@ func (t *TxStore) GetLatestVersion(ctx context.Context, scopeID, docID string) (
 	if m == nil {
 		return "", nil, &VersionNotFoundError{ScopeID: scopeID, DocID: docID, Version: 0}
 	}
-	hashes, err := textcas.RequiredChunkHashes(m)
-	if err != nil {
-		return "", nil, err
-	}
-	chunks, err := t.GetChunks(ctx, scopeID, hashes)
+	chunks, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+		return textcas.MissingChunks(m, bodies)
+	})
 	if err != nil {
 		return "", nil, err
 	}
@@ -688,18 +725,16 @@ func (t *TxStore) VerifyVersion(ctx context.Context, scopeID, docID string, vers
 	if m == nil {
 		return nil, &VersionNotFoundError{ScopeID: scopeID, DocID: docID, Version: version}
 	}
-	hashes, err := textcas.RequiredChunkHashes(m)
-	if err != nil {
-		return nil, err
-	}
-	chunks, err := t.GetChunks(ctx, scopeID, hashes)
+	chunks, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+		return textcas.MissingChunks(m, bodies)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return textcas.VerifyManifestIntegrity(m, chunks)
 }
 
-// DiffVersions performs a two-stage diff between two versions, loading only changed chunks.
+// DiffVersions performs a two-stage diff between two versions, loading only changed chunks/trees.
 func (t *TxStore) DiffVersions(
 	ctx context.Context,
 	scopeID, docID string,
@@ -724,14 +759,16 @@ func (t *TxStore) DiffVersions(
 	if err != nil {
 		return nil, err
 	}
-	chunks, err := t.GetChunks(ctx, scopeID, plan.RequiredHashes)
+	chunks, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+		return plan.MissingHashes(oldM.HashAlg, bodies)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return textcas.ExecuteDiffWithOptions(oldM, newM, plan, chunks, opts)
 }
 
-// DiffAgainstText performs a two-stage draft diff against a stored version, loading only changed base chunks.
+// DiffAgainstText performs a two-stage draft diff against a stored version, loading only changed base chunks/trees.
 func (t *TxStore) DiffAgainstText(
 	ctx context.Context,
 	scopeID, docID string,
@@ -740,6 +777,9 @@ func (t *TxStore) DiffAgainstText(
 	chunkCfg textcas.ChunkConfig,
 	opts textcas.DiffOptions,
 ) (*textcas.DiffResult, error) {
+	if !utf8.ValidString(draftText) {
+		return nil, fmt.Errorf("%w: draft text is not valid UTF-8", textcas.ErrInvalidUTF8)
+	}
 	baseM, err := t.fetchManifest(ctx, scopeID, docID, &baseVersion)
 	if err != nil {
 		return nil, err
@@ -751,7 +791,9 @@ func (t *TxStore) DiffAgainstText(
 	if err != nil {
 		return nil, err
 	}
-	chunks, err := t.GetChunks(ctx, scopeID, plan.RequiredHashes)
+	chunks, err := t.resolveChunks(ctx, scopeID, func(bodies map[string][]byte) ([]string, error) {
+		return plan.MissingHashes(baseM.HashAlg, bodies)
+	})
 	if err != nil {
 		return nil, err
 	}
