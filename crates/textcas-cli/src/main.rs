@@ -1,79 +1,93 @@
+mod completions;
+mod config;
+mod error;
+mod render;
+
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use textcas_core::{
-    format_unified_diff, ChunkConfig, ChunkStrategy, DiffOptions, HashAlg, DEFAULT_INLINE_THRESHOLD,
+use clap::{CommandFactory, Parser, Subcommand};
+use serde::Serialize;
+use textcas_core::{DiffOptions, DEFAULT_INLINE_THRESHOLD};
+use textcas_store::{ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore, StoreError, TextCas};
+
+use crate::completions::{generate_completions, Shell};
+use crate::config::{
+    format_config_toml, is_postgres_uri, resolve_color_only, resolve_config, BackendKind,
+    CliOverrides, ColorChoice, ResolvedConfig, Strategy, CONFIG_FILE_NAME, DEFAULT_FS_DIR,
+    DEFAULT_SCOPE, DEFAULT_SQLITE_FILE, WORKSPACE_DIR_NAME,
 };
-use textcas_store::{
-    ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore, StoreError, TextCas,
+use crate::error::CliError;
+use crate::render::{
+    render_diff, render_init, render_log, render_ls, render_put, render_restore, render_stats,
+    render_verify, Painter,
 };
 
-const EXIT_CODE_FAILURE: u8 = 1;
-// Exit code 2 is reserved by clap for CLI usage / argument parsing errors.
-const EXIT_CODE_VERSION_CONFLICT: u8 = 3;
+const ROOT_AFTER_HELP: &str = "\
+EXAMPLES:
+  # Initialize a zero-config workspace in the current directory (.textcas/)
+  textcas init
 
-enum CliError {
-    Store(StoreError),
-    Message(String),
-}
+  # Store versions from a file or stdin
+  textcas put charter.md --file ./charter.md -m \"initial draft\"
+  cat charter.md | textcas put charter.md --skip-unchanged -m \"update\"
 
-impl From<StoreError> for CliError {
-    fn from(err: StoreError) -> Self {
-        CliError::Store(err)
-    }
-}
+  # Inspect documents, history, two-stage diff, draft diff, restore, verify & stats
+  textcas ls
+  textcas log charter.md
+  textcas diff charter.md 1 2
+  textcas diff-draft charter.md --file ./charter.md
+  textcas restore charter.md 1 --expected-version 2
+  textcas verify
+  textcas stats --json
 
-impl std::fmt::Display for CliError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CliError::Store(e) => write!(f, "{}", e),
-            CliError::Message(m) => f.write_str(m),
-        }
-    }
-}
+  # Generate shell completions
+  textcas completions zsh > ~/.zfunc/_textcas
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum BackendKind {
-    Sqlite,
-    Fs,
-    #[cfg(feature = "postgres")]
-    Postgres,
-}
+CONFIG PRECEDENCE:
+  CLI flags > env vars (TEXTCAS_STORE, TEXTCAS_BACKEND, TEXTCAS_SCOPE) >
+  nearest ancestor .textcas/config.toml > ~/.config/textcas/config.toml
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Strategy {
-    Markdown,
-    Paragraph,
-}
+EXIT CODES:
+  0  Success
+  1  General, I/O, configuration, or backend error
+  2  Invalid CLI usage or arguments
+  3  Optimistic concurrency version conflict (--expected-version)
+  4  Not found (workspace, document, or version)
+  5  Cryptographic or structural integrity verification failure";
 
 #[derive(Debug, Parser)]
 #[command(
     name = "textcas",
     version,
-    about = "TextCAS — content-addressed text versioning & two-stage diff CLI"
+    about = "TextCAS — content-addressed text versioning & two-stage diff CLI",
+    after_help = ROOT_AFTER_HELP
 )]
 struct Cli {
-    /// Storage backend to use
-    #[arg(long, value_enum, default_value_t = BackendKind::Sqlite, global = true)]
-    backend: BackendKind,
+    /// Storage backend to use (sqlite, fs, or postgres)
+    #[arg(long, value_enum, global = true)]
+    backend: Option<BackendKind>,
 
-    /// Store location (SQLite file, filesystem directory or PostgreSQL URI)
+    /// Store location (SQLite file, filesystem directory, or PostgreSQL URI)
     #[arg(long, global = true)]
-    store: Option<PathBuf>,
+    store: Option<String>,
 
     /// Tenant / workspace isolation scope identifier
-    #[arg(long, default_value = "default", global = true)]
-    scope: String,
+    #[arg(long, global = true)]
+    scope: Option<String>,
 
     /// Inline threshold in UTF-8 bytes for short segments
-    #[arg(long, default_value_t = DEFAULT_INLINE_THRESHOLD, global = true)]
-    inline_threshold: usize,
+    #[arg(long, global = true)]
+    inline_threshold: Option<usize>,
 
-    /// Segmentation policy used only when saving
-    #[arg(long, value_enum, default_value_t = Strategy::Markdown, global = true)]
-    strategy: Strategy,
+    /// Segmentation policy used when saving or diffing drafts
+    #[arg(long, value_enum, global = true)]
+    strategy: Option<Strategy>,
+
+    /// Control colored terminal output (auto, always, never)
+    #[arg(long, value_enum, global = true)]
+    color: Option<ColorChoice>,
 
     /// Emit machine-readable JSON output
     #[arg(long, global = true)]
@@ -85,12 +99,34 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Save a new version of a document (reads from --file, --text, or stdin)
-    Save {
+    /// Initialize a local .textcas/ workspace configuration and store
+    #[command(after_help = "\
+EXAMPLES:
+  textcas init
+  textcas init --backend fs --scope team-a
+  textcas init --backend postgres --store postgres://user:pass@localhost:5432/textcas")]
+    Init {
+        /// Directory in which to create .textcas/ (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Overwrite an existing .textcas/config.toml
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Store a new version of a document (reads from --file, --text, or stdin)
+    #[command(
+        alias = "save",
+        after_help = "\
+EXAMPLES:
+  textcas put charter.md --file ./charter.md -m \"v1\"
+  echo '# Notes' | textcas put notes.md --skip-unchanged
+  textcas put charter.md --file ./charter.md --expected-version 1 --json"
+    )]
+    Put {
         /// Document identifier within the scope
         doc_id: String,
         /// Path to a UTF-8 input file
-        #[arg(long, conflicts_with = "text")]
+        #[arg(long, short = 'f', conflicts_with = "text")]
         file: Option<PathBuf>,
         /// Inline UTF-8 text content
         #[arg(long, conflicts_with = "file")]
@@ -105,19 +141,55 @@ enum Command {
         #[arg(long)]
         expected_version: Option<u64>,
         /// Skip creating a new version when the latest version already has identical content
-        #[arg(long, default_value_t = false)]
-        skip_if_unchanged: bool,
+        #[arg(long, alias = "skip-if-unchanged", default_value_t = false)]
+        skip_unchanged: bool,
     },
+
     /// Retrieve and reconstruct a document version (defaults to latest)
+    #[command(after_help = "\
+EXAMPLES:
+  textcas get charter.md
+  textcas get charter.md --version 1 --output ./charter-v1.md")]
     Get {
         doc_id: String,
         /// Specific version number (omit for latest)
         #[arg(long)]
         version: Option<u64>,
+        /// Write reconstructed text to a file instead of stdout
+        #[arg(long, short = 'o')]
+        output: Option<PathBuf>,
     },
-    /// List version history for a document
-    List { doc_id: String },
+
+    /// List documents and latest version summaries in the current scope
+    #[command(after_help = "\
+EXAMPLES:
+  textcas ls
+  textcas ls docs/ --json")]
+    Ls {
+        /// Optional document ID prefix filter
+        prefix: Option<String>,
+    },
+
+    /// Show version history for a document
+    #[command(
+        alias = "list",
+        after_help = "\
+EXAMPLES:
+  textcas log charter.md
+  textcas log charter.md --limit 5 --json"
+    )]
+    Log {
+        doc_id: String,
+        /// Show only the most recent N versions
+        #[arg(long, short = 'n')]
+        limit: Option<usize>,
+    },
+
     /// Compute two-stage diff between two versions of a document
+    #[command(after_help = "\
+EXAMPLES:
+  textcas diff charter.md 1 2
+  textcas diff charter.md 1 2 -U 3 --inline --json")]
     Diff {
         doc_id: String,
         old_version: u64,
@@ -129,15 +201,22 @@ enum Command {
         #[arg(long)]
         inline: bool,
     },
-    /// Preview two-stage diff between a stored version (defaults to latest) and unpersisted draft text
+
+    /// Preview two-stage diff between a stored version and unsaved draft text (zero writes)
+    #[command(
+        name = "diff-draft",
+        after_help = "\
+EXAMPLES:
+  textcas diff-draft charter.md --file ./charter.md
+  cat draft.md | textcas diff-draft charter.md --version 1 -U 3 --inline --json"
+    )]
     DiffDraft {
-        /// Document identifier within the scope
         doc_id: String,
-        /// Base version to compare against (omit for latest)
+        /// Base version number to compare against (omit for latest)
         #[arg(long)]
         version: Option<u64>,
-        /// Path to a UTF-8 draft input file
-        #[arg(long, conflicts_with = "text")]
+        /// Path to a UTF-8 draft file
+        #[arg(long, short = 'f', conflicts_with = "text")]
         file: Option<PathBuf>,
         /// Inline UTF-8 draft text content
         #[arg(long, conflicts_with = "file")]
@@ -149,7 +228,12 @@ enum Command {
         #[arg(long)]
         inline: bool,
     },
+
     /// Restore a historical version by appending a new immutable version
+    #[command(after_help = "\
+EXAMPLES:
+  textcas restore charter.md 1
+  textcas restore charter.md 1 --expected-version 2 -m \"rollback\"")]
     Restore {
         doc_id: String,
         target_version: u64,
@@ -161,138 +245,336 @@ enum Command {
         #[arg(long)]
         expected_version: Option<u64>,
     },
-    /// Verify cryptographic & structural integrity of one version (or all versions)
+
+    /// Verify cryptographic & structural integrity of one document, version, or all documents
+    #[command(after_help = "\
+EXAMPLES:
+  textcas verify
+  textcas verify charter.md
+  textcas verify charter.md --version 2 --json")]
     Verify {
-        doc_id: String,
-        /// Specific version number (omit to verify all versions)
-        #[arg(long)]
+        /// Document identifier (omit or pass --all to verify every document in scope)
+        doc_id: Option<String>,
+        /// Specific version number (requires doc_id)
+        #[arg(long, requires = "doc_id", conflicts_with = "all")]
         version: Option<u64>,
+        /// Verify every version of every document in the active scope
+        #[arg(long, conflicts_with = "doc_id")]
+        all: bool,
     },
+
+    /// Show storage and deduplication statistics for the active scope
+    #[command(after_help = "\
+EXAMPLES:
+  textcas stats
+  textcas stats --json")]
+    Stats,
+
     /// Inspect the raw Schema-1 manifest JSON of a version (defaults to latest)
     Inspect {
         doc_id: String,
         #[arg(long)]
         version: Option<u64>,
     },
+
+    /// Generate shell completion scripts for bash, zsh, or fish
+    #[command(after_help = "\
+EXAMPLES:
+  textcas completions bash > ~/.local/share/bash-completion/completions/textcas
+  textcas completions zsh > ~/.zfunc/_textcas
+  textcas completions fish > ~/.config/fish/completions/textcas.fish")]
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct InitOutput {
+    workspace_root: String,
+    config_path: String,
+    backend: BackendKind,
+    store: String,
+    scope: String,
+    inline_threshold: usize,
+    strategy: Strategy,
+    initialized: bool,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let store_path = cli.store.clone().unwrap_or_else(|| match cli.backend {
-        BackendKind::Sqlite => PathBuf::from(".textcas.db"),
-        BackendKind::Fs => PathBuf::from(".textcas"),
-        #[cfg(feature = "postgres")]
-        BackendKind::Postgres => PathBuf::new(),
-    });
+    let fallback_color = resolve_color_only(cli.color);
 
-    let chunk_cfg = ChunkConfig {
-        inline_threshold: cli.inline_threshold,
-        strategy: match cli.strategy {
-            Strategy::Markdown => ChunkStrategy::MarkdownSemantic,
-            Strategy::Paragraph => ChunkStrategy::BlankLineParagraph,
-        },
-        hash_alg: HashAlg::Sha256,
-    };
-
-    let result = match cli.backend {
-        #[cfg(feature = "postgres")]
-        BackendKind::Postgres => match store_path.to_str().filter(|s| !s.is_empty()) {
-            Some(url) => match textcas_store::PostgresStore::connect(url).await {
-                Ok(store) => {
-                    let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
-                    dispatch(&cas, &cli).await
-                }
-                Err(e) => Err(CliError::Store(e)),
-            },
-            None => Err(CliError::Message("--backend postgres requires --store postgres://...".into())),
-        },
-        BackendKind::Sqlite => match SqliteStore::open(&store_path) {
-            Ok(store) => {
-                let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
-                dispatch(&cas, &cli).await
-            }
-            Err(e) => Err(CliError::Store(e)),
-        },
-        BackendKind::Fs => match FsStore::open(&store_path) {
-            Ok(store) => {
-                let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
-                dispatch(&cas, &cli).await
-            }
-            Err(e) => Err(CliError::Store(e)),
-        },
-    };
-
+    let result = run(cli).await;
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            let msg = err.to_string();
-            match err {
-                CliError::Store(StoreError::VersionConflict {
-                    scope_id,
-                    doc_id,
-                    expected,
-                    actual,
-                }) => {
-                    if cli.json {
-                        let payload = serde_json::json!({
-                            "error": "version_conflict",
-                            "code": EXIT_CODE_VERSION_CONFLICT,
-                            "scope_id": scope_id,
-                            "doc_id": doc_id,
-                            "expected": expected,
-                            "actual": actual,
-                            "message": msg,
-                        });
-                        eprintln!(
-                            "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or(msg)
-                        );
-                    } else {
-                        eprintln!("error: {}", msg);
-                    }
-                    ExitCode::from(EXIT_CODE_VERSION_CONFLICT)
+        Err((err, json, color)) => {
+            let code = err.exit_code();
+            if json {
+                let payload = err.to_json_payload();
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string())
+                );
+            } else {
+                let painter = Painter::for_stderr(color.unwrap_or(fallback_color));
+                eprintln!("{} {}", painter.red("error:"), err);
+            }
+            ExitCode::from(code)
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), (CliError, bool, Option<ColorChoice>)> {
+    let json = cli.json;
+
+    // Commands that do not require an existing workspace.
+    match &cli.command {
+        Command::Completions { shell } => {
+            let cmd = Cli::command();
+            print!("{}", generate_completions(*shell, &cmd));
+            return Ok(());
+        }
+        Command::Init { path, force } => {
+            let color = resolve_color_only(cli.color);
+            return handle_init(&cli, path.as_ref(), *force, color)
+                .map_err(|e| (e, json, Some(color)));
+        }
+        _ => {}
+    }
+
+    let cwd = std::env::current_dir()
+        .map_err(|e| (CliError::Message(format!("failed to determine current directory: {}", e)), json, cli.color))?;
+
+    let overrides = CliOverrides {
+        backend: cli.backend,
+        store: cli.store.clone(),
+        scope: cli.scope.clone(),
+        inline_threshold: cli.inline_threshold,
+        strategy: cli.strategy,
+        color: cli.color,
+    };
+
+    let cfg = resolve_config(&overrides, &cwd).map_err(|e| (e, json, cli.color))?;
+    let color = cfg.color;
+
+    run_with_config(&cli, &cfg)
+        .await
+        .map_err(|e| (e, json, Some(color)))
+}
+
+fn handle_init(
+    cli: &Cli,
+    target_path: Option<&PathBuf>,
+    force: bool,
+    color: ColorChoice,
+) -> Result<(), CliError> {
+    let base_dir = match target_path {
+        Some(p) => {
+            std::fs::create_dir_all(p).map_err(|e| {
+                CliError::Message(format!("failed to create '{}': {}", p.display(), e))
+            })?;
+            p.clone()
+        }
+        None => std::env::current_dir()
+            .map_err(|e| CliError::Message(format!("failed to determine current directory: {}", e)))?,
+    };
+    let workspace_root = std::fs::canonicalize(&base_dir).unwrap_or(base_dir);
+    let dot_dir = workspace_root.join(WORKSPACE_DIR_NAME);
+    let config_path = dot_dir.join(CONFIG_FILE_NAME);
+
+    if config_path.exists() && !force {
+        return Err(CliError::Config(format!(
+            "TextCAS workspace already initialized at '{}' (pass --force to overwrite config)",
+            config_path.display()
+        )));
+    }
+
+    let backend = match (cli.backend, cli.store.as_deref()) {
+        (Some(b), _) => b,
+        (None, Some(s)) if is_postgres_uri(s) => BackendKind::Postgres,
+        (None, _) => BackendKind::Sqlite,
+    };
+
+    let scope = cli
+        .scope
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SCOPE.to_string());
+    textcas_core::validate_identifier("scope_id", &scope)
+        .map_err(|e| CliError::Store(StoreError::from(e)))?;
+
+    let inline_threshold = cli.inline_threshold.unwrap_or(DEFAULT_INLINE_THRESHOLD);
+    let strategy = cli.strategy.unwrap_or(Strategy::Markdown);
+
+    let (config_store_value, resolved_store_display) = match backend {
+        BackendKind::Sqlite => match &cli.store {
+            Some(custom) => {
+                let p = PathBuf::from(custom);
+                let abs = if p.is_absolute() {
+                    p
+                } else {
+                    workspace_root.join(p)
+                };
+                (
+                    abs.to_string_lossy().into_owned(),
+                    abs.to_string_lossy().into_owned(),
+                )
+            }
+            None => (
+                DEFAULT_SQLITE_FILE.to_string(),
+                dot_dir.join(DEFAULT_SQLITE_FILE).to_string_lossy().into_owned(),
+            ),
+        },
+        BackendKind::Fs => match &cli.store {
+            Some(custom) => {
+                let p = PathBuf::from(custom);
+                let abs = if p.is_absolute() {
+                    p
+                } else {
+                    workspace_root.join(p)
+                };
+                (
+                    abs.to_string_lossy().into_owned(),
+                    abs.to_string_lossy().into_owned(),
+                )
+            }
+            None => (
+                DEFAULT_FS_DIR.to_string(),
+                dot_dir.join(DEFAULT_FS_DIR).to_string_lossy().into_owned(),
+            ),
+        },
+        BackendKind::Postgres => {
+            let Some(uri) = cli.store.as_deref().filter(|s| !s.trim().is_empty()) else {
+                return Err(CliError::Config(
+                    "--backend postgres requires --store postgres://...".into(),
+                ));
+            };
+            (uri.to_string(), uri.to_string())
+        }
+    };
+
+    std::fs::create_dir_all(&dot_dir).map_err(|e| {
+        CliError::Message(format!("failed to create '{}': {}", dot_dir.display(), e))
+    })?;
+
+    // Initialize local store up front so the workspace is immediately ready.
+    match backend {
+        BackendKind::Sqlite => {
+            let _ = SqliteStore::open(&resolved_store_display)?;
+        }
+        BackendKind::Fs => {
+            let _ = FsStore::open(&resolved_store_display)?;
+        }
+        BackendKind::Postgres => {}
+    }
+
+    let toml_text = format_config_toml(
+        backend,
+        &config_store_value,
+        &scope,
+        inline_threshold,
+        strategy,
+    );
+    std::fs::write(&config_path, toml_text).map_err(|e| {
+        CliError::Message(format!(
+            "failed to write '{}': {}",
+            config_path.display(),
+            e
+        ))
+    })?;
+
+    if cli.json {
+        let out = InitOutput {
+            workspace_root: workspace_root.to_string_lossy().into_owned(),
+            config_path: config_path.to_string_lossy().into_owned(),
+            backend,
+            store: resolved_store_display,
+            scope,
+            inline_threshold,
+            strategy,
+            initialized: true,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| CliError::Message(e.to_string()))?
+        );
+    } else {
+        let painter = Painter::for_stdout(color);
+        print!(
+            "{}",
+            render_init(
+                &workspace_root.to_string_lossy(),
+                &config_path.to_string_lossy(),
+                backend,
+                &resolved_store_display,
+                &scope,
+                &painter,
+            )
+        );
+    }
+    Ok(())
+}
+
+async fn run_with_config(cli: &Cli, cfg: &ResolvedConfig) -> Result<(), CliError> {
+    let chunk_cfg = cfg.chunk_config();
+    match cfg.backend {
+        BackendKind::Sqlite => {
+            let store = SqliteStore::open(&cfg.store)?;
+            let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
+            dispatch(&cas, cli, cfg).await
+        }
+        BackendKind::Fs => {
+            let store = FsStore::open(&cfg.store)?;
+            let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
+            dispatch(&cas, cli, cfg).await
+        }
+        BackendKind::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                if cfg.store.trim().is_empty() {
+                    return Err(CliError::Config(
+                        "--backend postgres requires --store postgres://... (or TEXTCAS_STORE)"
+                            .into(),
+                    ));
                 }
-                _ => {
-                    if cli.json {
-                        let payload = serde_json::json!({
-                            "error": "error",
-                            "code": EXIT_CODE_FAILURE,
-                            "message": msg,
-                        });
-                        eprintln!(
-                            "{}",
-                            serde_json::to_string_pretty(&payload).unwrap_or(msg)
-                        );
-                    } else {
-                        eprintln!("error: {}", msg);
-                    }
-                    ExitCode::from(EXIT_CODE_FAILURE)
-                }
+                let store = textcas_store::PostgresStore::connect(&cfg.store).await?;
+                let cas = TextCas::new(store.clone(), store).with_chunk_config(chunk_cfg);
+                dispatch(&cas, cli, cfg).await
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                Err(CliError::FeatureDisabled(
+                    "PostgreSQL backend is not enabled in this build; rebuild or install with `--features postgres`".into(),
+                ))
             }
         }
     }
 }
 
-async fn dispatch<M, C>(cas: &TextCas<M, C>, cli: &Cli) -> Result<(), CliError>
+async fn dispatch<M, C>(cas: &TextCas<M, C>, cli: &Cli, cfg: &ResolvedConfig) -> Result<(), CliError>
 where
     M: ManifestStore,
     C: ChunkStore,
 {
+    let painter = Painter::for_stdout(cfg.color);
+
     match &cli.command {
-        Command::Save {
+        Command::Init { .. } | Command::Completions { .. } => unreachable!(),
+        Command::Put {
             doc_id,
             file,
             text,
             author,
             message,
             expected_version,
-            skip_if_unchanged,
+            skip_unchanged,
         } => {
             let input = read_input_text(file.as_ref(), text.as_ref()).map_err(CliError::Message)?;
             let res = cas
                 .save_version(
-                    &cli.scope,
+                    &cfg.scope,
                     doc_id,
                     &input,
                     SaveOptions {
@@ -300,94 +582,75 @@ where
                         message: message.clone(),
                         created_at: None,
                         expected_version: *expected_version,
-                        skip_if_unchanged: *skip_if_unchanged,
+                        skip_if_unchanged: *skip_unchanged,
                     },
                 )
                 .await?;
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
-            } else if res.unchanged {
-                println!(
-                    "unchanged {}/{} v{} ({} bytes, {} entries, content_hash={})",
-                    res.manifest.scope_id,
-                    res.manifest.doc_id,
-                    res.manifest.version,
-                    res.manifest.total_bytes,
-                    res.manifest.entries.len(),
-                    &res.manifest.content_hash.as_str()[..12]
-                );
+                print_json(&res)?;
             } else {
-                println!(
-                    "saved {}/{} v{} ({} bytes, {} entries, chunks_written={}, chunks_reused={}, content_hash={})",
-                    res.manifest.scope_id,
-                    res.manifest.doc_id,
-                    res.manifest.version,
-                    res.manifest.total_bytes,
-                    res.manifest.entries.len(),
-                    res.chunks_written,
-                    res.chunks_reused,
-                    &res.manifest.content_hash.as_str()[..12]
-                );
+                print!("{}", render_put(&res, &painter));
             }
         }
-        Command::Get { doc_id, version } => {
+        Command::Get {
+            doc_id,
+            version,
+            output,
+        } => {
             let res = match version {
-                Some(v) => cas.get_version(&cli.scope, doc_id, *v).await?,
-                None => cas.get_latest(&cli.scope, doc_id).await?,
+                Some(v) => cas.get_version(&cfg.scope, doc_id, *v).await?,
+                None => cas.get_latest(&cfg.scope, doc_id).await?,
             };
 
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&res)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
+            if let Some(path) = output {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            CliError::Message(format!(
+                                "failed to create parent directory '{}': {}",
+                                parent.display(),
+                                e
+                            ))
+                        })?;
+                    }
+                }
+                std::fs::write(path, &res.text).map_err(|e| {
+                    CliError::Message(format!("failed to write '{}': {}", path.display(), e))
+                })?;
+                if cli.json {
+                    print_json(&res)?;
+                }
+            } else if cli.json {
+                print_json(&res)?;
             } else {
                 print!("{}", res.text);
             }
         }
-        Command::List { doc_id } => {
-            let summaries = cas.list_versions(&cli.scope, doc_id).await?;
+        Command::Ls { prefix } => {
+            let mut docs = cas.list_documents(&cfg.scope).await?;
+            if let Some(pfx) = prefix {
+                docs.retain(|d| d.doc_id.starts_with(pfx.as_str()));
+            }
+            if cli.json {
+                print_json(&docs)?;
+            } else {
+                print!("{}", render_ls(&cfg.scope, &docs, &painter));
+            }
+        }
+        Command::Log { doc_id, limit } => {
+            let mut summaries = cas.list_versions(&cfg.scope, doc_id).await?;
+            if let Some(n) = limit {
+                if summaries.len() > *n {
+                    let keep_from = summaries.len() - *n;
+                    summaries = summaries.split_off(keep_from);
+                }
+            }
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&summaries)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
-            } else if summaries.is_empty() {
-                println!("(no versions for {}/{})", cli.scope, doc_id);
+                print_json(&summaries)?;
             } else {
-                println!(
-                    "{:<6} {:<8} {:<10} {:<10} {:<8} {:<20} {}",
-                    "VER", "PARENT", "RESTORED", "BYTES", "CHUNKS", "CREATED_AT", "MESSAGE"
-                );
-                for s in summaries {
-                    let parent = s
-                        .parent_version
-                        .map(|v| format!("v{}", v))
-                        .unwrap_or_else(|| "-".to_string());
-                    let restored = s
-                        .restored_from
-                        .map(|v| format!("v{}", v))
-                        .unwrap_or_else(|| "-".to_string());
-                    let msg = s.message.as_deref().unwrap_or("-");
-                    println!(
-                        "v{:<5} {:<8} {:<10} {:<10} {:<8} {:<20} {}",
-                        s.version,
-                        parent,
-                        restored,
-                        s.total_bytes,
-                        s.chunk_count,
-                        s.created_at,
-                        msg
-                    );
-                }
+                print!("{}", render_log(&cfg.scope, doc_id, &summaries, &painter));
             }
         }
         Command::Diff {
@@ -402,17 +665,13 @@ where
                 inline_diff: *inline,
             };
             let diff = cas
-                .diff_with_options(&cli.scope, doc_id, *old_version, *new_version, &opts)
+                .diff_with_options(&cfg.scope, doc_id, *old_version, *new_version, &opts)
                 .await?;
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&diff)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
+                print_json(&diff)?;
             } else {
-                print!("{}", format_unified_diff(&diff));
+                print!("{}", render_diff(&diff, &painter));
             }
         }
         Command::DiffDraft {
@@ -423,23 +682,19 @@ where
             context,
             inline,
         } => {
-            let input = read_input_text(file.as_ref(), text.as_ref()).map_err(CliError::Message)?;
+            let draft = read_input_text(file.as_ref(), text.as_ref()).map_err(CliError::Message)?;
             let opts = DiffOptions {
                 context_lines: *context,
                 inline_diff: *inline,
             };
             let diff = cas
-                .diff_against_text(&cli.scope, doc_id, *version, &input, &opts)
+                .diff_against_text(&cfg.scope, doc_id, *version, &draft, &opts)
                 .await?;
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&diff)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
+                print_json(&diff)?;
             } else {
-                print!("{}", format_unified_diff(&diff));
+                print!("{}", render_diff(&diff, &painter));
             }
         }
         Command::Restore {
@@ -451,7 +706,7 @@ where
         } => {
             let manifest = cas
                 .restore(
-                    &cli.scope,
+                    &cfg.scope,
                     doc_id,
                     *target_version,
                     SaveOptions {
@@ -465,90 +720,86 @@ where
                 .await?;
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&manifest)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
+                print_json(&manifest)?;
             } else {
-                println!(
-                    "restored {}/{} v{} -> new v{} (parent={:?}, total_bytes={})",
-                    manifest.scope_id,
-                    manifest.doc_id,
-                    target_version,
-                    manifest.version,
-                    manifest.parent_version,
-                    manifest.total_bytes
-                );
+                print!("{}", render_restore(*target_version, &manifest, &painter));
             }
         }
-        Command::Verify { doc_id, version } => {
+        Command::Verify {
+            doc_id,
+            version,
+            all: _,
+        } => {
             let mut reports = Vec::new();
-            match version {
-                Some(v) => {
-                    reports.push(cas.verify(&cli.scope, doc_id, *v).await?);
+            match (doc_id.as_deref(), version) {
+                (Some(doc), Some(v)) => {
+                    reports.push(cas.verify(&cfg.scope, doc, *v).await?);
                 }
-                None => {
-                    let versions = cas.list_versions(&cli.scope, doc_id).await?;
+                (Some(doc), None) => {
+                    let versions = cas.list_versions(&cfg.scope, doc).await?;
                     if versions.is_empty() {
                         return Err(CliError::Store(StoreError::DocumentNotFound {
-                            scope_id: cli.scope.clone(),
-                            doc_id: doc_id.clone(),
+                            scope_id: cfg.scope.clone(),
+                            doc_id: doc.to_string(),
                         }));
                     }
                     for summary in versions {
-                        reports.push(cas.verify(&cli.scope, doc_id, summary.version).await?);
+                        reports.push(cas.verify(&cfg.scope, doc, summary.version).await?);
+                    }
+                }
+                (None, _) => {
+                    let docs = cas.list_documents(&cfg.scope).await?;
+                    for doc in docs {
+                        let versions = cas.list_versions(&cfg.scope, &doc.doc_id).await?;
+                        for summary in versions {
+                            reports.push(cas.verify(&cfg.scope, &doc.doc_id, summary.version).await?);
+                        }
                     }
                 }
             }
 
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&reports)
-                        .map_err(|e| CliError::Message(e.to_string()))?
-                );
+                print_json(&reports)?;
             } else {
-                for r in reports {
-                    println!(
-                        "OK {}/{} v{} ({} bytes, inline={}, chunk_refs={}, unique_chunks_verified={})",
-                        r.scope_id,
-                        r.doc_id,
-                        r.version,
-                        r.total_bytes,
-                        r.inline_entries,
-                        r.chunk_entries,
-                        r.unique_chunks_verified
-                    );
-                }
+                print!("{}", render_verify(&reports, &cfg.scope, &painter));
+            }
+        }
+        Command::Stats => {
+            let stats = cas.stats(&cfg.scope).await?;
+            if cli.json {
+                print_json(&stats)?;
+            } else {
+                print!("{}", render_stats(&stats, &painter));
             }
         }
         Command::Inspect { doc_id, version } => {
             let manifest = match version {
-                Some(v) => cas.get_manifest(&cli.scope, doc_id, *v).await?,
+                Some(v) => cas.get_manifest(&cfg.scope, doc_id, *v).await?,
                 None => {
-                    let list = cas.list_versions(&cli.scope, doc_id).await?;
+                    let list = cas.list_versions(&cfg.scope, doc_id).await?;
                     let latest = list
                         .last()
                         .ok_or_else(|| {
                             CliError::Store(StoreError::DocumentNotFound {
-                                scope_id: cli.scope.clone(),
+                                scope_id: cfg.scope.clone(),
                                 doc_id: doc_id.clone(),
                             })
                         })?
                         .version;
-                    cas.get_manifest(&cli.scope, doc_id, latest).await?
+                    cas.get_manifest(&cfg.scope, doc_id, latest).await?
                 }
             };
 
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&manifest)
-                    .map_err(|e| CliError::Message(e.to_string()))?
-            );
+            print_json(&manifest)?;
         }
     }
 
+    Ok(())
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| CliError::Message(e.to_string()))?;
+    println!("{}", text);
     Ok(())
 }
 

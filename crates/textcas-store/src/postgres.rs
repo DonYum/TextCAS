@@ -11,7 +11,10 @@ use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Transact
 
 use crate::time::utc_now_rfc3339;
 use crate::traits::AtomicWriter;
-use crate::{ChunkStore, ManifestDraft, ManifestStore, SaveOptions, SaveResult, StoreError};
+use crate::{
+    ChunkStore, ChunkStoreStats, DocumentSummary, ManifestDraft, ManifestStore, SaveOptions,
+    SaveResult, StoreError,
+};
 
 #[derive(Clone)]
 pub struct PostgresStore {
@@ -204,6 +207,24 @@ impl ChunkStore for PostgresStore {
             .await?
             .is_some())
     }
+
+    async fn chunk_stats(&self, scope: &str) -> Result<ChunkStoreStats> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        let row = db
+            .query_one(
+                "SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint
+                 FROM textcas_chunks WHERE scope_id = $1",
+                &[&scope],
+            )
+            .await?;
+        let count: i64 = row.try_get(0)?;
+        let bytes: i64 = row.try_get(1)?;
+        Ok(ChunkStoreStats {
+            unique_chunks: count.max(0) as u64,
+            stored_bytes: bytes.max(0) as u64,
+        })
+    }
 }
 
 fn decode(row: Row, scope: &str, doc: &str) -> Result<Manifest> {
@@ -394,5 +415,47 @@ impl ManifestStore for PostgresStore {
         .into_iter()
         .map(|r| Ok(decode(r, scope, doc)?.summary()))
         .collect()
+    }
+
+    async fn list_documents(&self, scope: &str) -> Result<Vec<DocumentSummary>> {
+        validate_identifier("scope_id", scope)?;
+        let db = self.client().await?;
+        let rows = db
+            .query(
+                "SELECT m.doc_id, m.version, m.manifest::text, c.cnt::bigint
+                 FROM textcas_manifests m
+                 JOIN (
+                     SELECT doc_id, MAX(version) AS max_ver, COUNT(*) AS cnt
+                     FROM textcas_manifests
+                     WHERE scope_id = $1
+                     GROUP BY doc_id
+                 ) c ON m.doc_id = c.doc_id AND m.version = c.max_ver
+                 WHERE m.scope_id = $1
+                 ORDER BY m.doc_id ASC",
+                &[&scope],
+            )
+            .await?;
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let doc_id: String = row.try_get(0)?;
+            let version: i64 = row.try_get(1)?;
+            let raw: String = row.try_get(2)?;
+            let cnt: i64 = row.try_get(3)?;
+            let m: Manifest = serde_json::from_str(&raw)?;
+            m.validate_structure()?;
+            m.validate_identity(scope, &doc_id, Some(version as u64))?;
+            docs.push(DocumentSummary {
+                scope_id: m.scope_id,
+                doc_id: m.doc_id,
+                latest_version: m.version,
+                version_count: cnt.max(0) as u64,
+                total_bytes: m.total_bytes,
+                content_hash: m.content_hash,
+                updated_at: m.created_at,
+                author: m.author,
+                message: m.message,
+            });
+        }
+        Ok(docs)
     }
 }

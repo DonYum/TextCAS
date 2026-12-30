@@ -853,13 +853,13 @@ fn cli_skip_if_unchanged_rejects_corrupted_and_missing_chunks_on_sqlite_and_fs()
         ]);
         assert_eq!(out.status.code(), Some(3));
 
-        // Matching expected-version 1 + --skip-if-unchanged must FAIL (exit 1, not unchanged=true).
+        // Matching expected-version 1 + --skip-if-unchanged must FAIL with integrity exit code 5.
         let out = run_cli(&[
             "--backend", "sqlite", "--store", db_str, "--scope", "s1",
             "--json", "save", "recover", "--text", &original,
             "--expected-version", "1", "--skip-if-unchanged",
         ]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(5));
         assert!(out.stdout.is_empty());
 
         let list_out = run_cli(&[
@@ -905,13 +905,13 @@ fn cli_skip_if_unchanged_rejects_corrupted_and_missing_chunks_on_sqlite_and_fs()
         ]);
         assert_eq!(out.status.code(), Some(3));
 
-        // Matching expected-version 1 + --skip-if-unchanged must FAIL (exit 1, not unchanged=true).
+        // Matching expected-version 1 + --skip-if-unchanged must FAIL with integrity exit code 5.
         let out = run_cli(&[
             "--backend", "fs", "--store", root_str, "--scope", "s1",
             "--json", "save", "recover", "--text", &original,
             "--expected-version", "1", "--skip-if-unchanged",
         ]);
-        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.status.code(), Some(5));
         assert!(out.stdout.is_empty());
 
         let list_out = run_cli(&[
@@ -1066,5 +1066,486 @@ fn cli_sqlite_cold_start_concurrent_processes() {
         assert!(list_out.status.success());
         let list: Value = serde_json::from_slice(&list_out.stdout).unwrap();
         assert_eq!(list.as_array().unwrap().len(), 1);
+    }
+}
+
+fn clean_cmd() -> Command {
+    let mut cmd = Command::new(bin());
+    for key in [
+        "TEXTCAS_STORE",
+        "TEXTCAS_BACKEND",
+        "TEXTCAS_SCOPE",
+        "TEXTCAS_INLINE_THRESHOLD",
+        "TEXTCAS_STRATEGY",
+        "TEXTCAS_COLOR",
+        "NO_COLOR",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[test]
+fn zero_config_workspace_lifecycle_and_json_exit_code_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("workspace");
+    let nested = ws.join("docs").join("nested");
+    let isolated = tmp.path().join("no-workspace");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&isolated).unwrap();
+
+    // 1. Running outside any workspace with no --store / env returns exit code 4 (workspace_not_found).
+    let out = clean_cmd()
+        .current_dir(&isolated)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "ls"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err["error"], "workspace_not_found");
+    assert_eq!(err["code"], 4);
+
+    // 2. `textcas init --json` creates `.textcas/config.toml` and `.textcas/store.db`.
+    let out = clean_cmd()
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--scope", "acme", "--json", "init"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(init_json["initialized"], true);
+    assert_eq!(init_json["backend"], "sqlite");
+    assert_eq!(init_json["scope"], "acme");
+    assert!(ws.join(".textcas/config.toml").is_file());
+    assert!(ws.join(".textcas/store.db").is_file());
+
+    // Re-running init without --force fails with code 1 (config_error).
+    let out = clean_cmd()
+        .current_dir(&ws)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let init_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(init_err["error"], "config_error");
+    assert_eq!(init_err["code"], 1);
+
+    // 3. Upward `.textcas/` discovery from nested subdirectory works without any flags!
+    let p1 = "第一段共享长内容，用来验证跨版本去重与两阶段跳过机制。".repeat(12);
+    let p2_v1 = "第二段初始版本内容，待后续修改。".repeat(12);
+    let p2_v2 = "第二段已修订内容，新增治理条款。".repeat(12);
+    let p2_draft = "第二段草稿预览内容，尚未写入存储。".repeat(12);
+
+    let v1_text = format!("# Spec\n\n{}\n\n## Details\n\n{}\n", p1, p2_v1);
+    let v2_text = format!("# Spec\n\n{}\n\n## Details\n\n{}\n", p1, p2_v2);
+    let draft_text = format!("# Spec\n\n{}\n\n## Details\n\n{}\n", p1, p2_draft);
+
+    let v1_file = nested.join("spec.md");
+    std::fs::write(&v1_file, &v1_text).unwrap();
+
+    // `put --file` from nested directory
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args([
+            "--json",
+            "put",
+            "spec.md",
+            "--file",
+            v1_file.to_str().unwrap(),
+            "--expected-version",
+            "0",
+            "--author",
+            "agent",
+            "-m",
+            "initial",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let put1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(put1["manifest"]["scope_id"], "acme");
+    assert_eq!(put1["manifest"]["version"], 1);
+    assert_eq!(put1["unchanged"], false);
+
+    // `put --skip-unchanged` via stdin skips creating v2
+    let mut child = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "put", "spec.md", "--skip-unchanged"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(v1_text.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let put_skip: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(put_skip["manifest"]["version"], 1);
+    assert_eq!(put_skip["unchanged"], true);
+
+    // `put` v2
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args([
+            "--json",
+            "put",
+            "spec.md",
+            "--text",
+            &v2_text,
+            "--expected-version",
+            "1",
+            "-m",
+            "v2",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let put2: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(put2["manifest"]["version"], 2);
+    assert_eq!(put2["chunks_reused"], 1);
+
+    // Put a second doc to test `ls` sorting & prefix filter
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["put", "notes/todo.md", "--text", "# Todo\n\nShip CLI\n"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    // 4. `ls --json` and `ls <prefix> --json`
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "ls"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let ls_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let arr = ls_json.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["doc_id"], "notes/todo.md");
+    assert_eq!(arr[1]["doc_id"], "spec.md");
+    assert_eq!(arr[1]["latest_version"], 2);
+    assert_eq!(arr[1]["version_count"], 2);
+
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "ls", "notes/"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let ls_pfx: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ls_pfx.as_array().unwrap().len(), 1);
+
+    // 5. `log --json` and `log --limit 1`
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "log", "spec.md", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let log_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(log_json.as_array().unwrap().len(), 1);
+    assert_eq!(log_json[0]["version"], 2);
+
+    // 6. `diff` with `--color always` emits ANSI codes; `--color never` emits plain text
+    let out_colored = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--color", "always", "diff", "spec.md", "1", "2"])
+        .output()
+        .unwrap();
+    assert!(out_colored.status.success());
+    assert!(String::from_utf8_lossy(&out_colored.stdout).contains("\x1b["));
+
+    let out_plain = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--color", "never", "diff", "spec.md", "1", "2"])
+        .output()
+        .unwrap();
+    assert!(out_plain.status.success());
+    assert!(!String::from_utf8_lossy(&out_plain.stdout).contains("\x1b["));
+
+    // 7. `diff-draft --json` and human output (zero writes, with `-U` and `--inline`)
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args([
+            "--json",
+            "diff-draft",
+            "spec.md",
+            "-U",
+            "2",
+            "--inline",
+            "--text",
+            &draft_text,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let draft_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(draft_json["old_version"], 2);
+    assert_eq!(draft_json["new_version"], Value::Null);
+    assert_eq!(draft_json["new_label"], "draft");
+    assert_eq!(draft_json["stats"]["is_identical"], false);
+    assert_eq!(draft_json["stats"]["skipped_chunks"], 1);
+
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["diff-draft", "spec.md", "--version", "1", "--text", &v1_text])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let draft_text_out = String::from_utf8_lossy(&out.stdout);
+    assert!(draft_text_out.contains("@draft"));
+    assert!(draft_text_out.contains("no differences"));
+
+    // 8. `get --output` writes reconstructed file
+    let export_path = nested.join("exported.md");
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args([
+            "get",
+            "spec.md",
+            "--version",
+            "1",
+            "--output",
+            export_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&export_path).unwrap(), v1_text);
+
+    // 9. `restore`, `verify` (all docs in scope), and `stats --json`
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "restore", "spec.md", "1", "--expected-version", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let rest_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rest_json["version"], 3);
+    assert_eq!(rest_json["restored_from"], 1);
+
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "verify"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let verify_all: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // notes/todo.md (1 version) + spec.md (3 versions) = 4 verified versions
+    assert_eq!(verify_all.as_array().unwrap().len(), 4);
+
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stats_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stats_json["scope_id"], "acme");
+    assert_eq!(stats_json["document_count"], 2);
+    assert_eq!(stats_json["version_count"], 4);
+    assert!(stats_json["dedup_saved_bytes"].as_u64().unwrap() > 0);
+
+    // Human stats output renders cleanly
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["stats"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dedup saved:"));
+
+    // 10. Semantic exit codes:
+    // 10a. Missing document -> exit code 4
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "get", "does-not-exist.md"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let nf_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(nf_err["error"], "not_found");
+    assert_eq!(nf_err["resource"], "document");
+    assert_eq!(nf_err["code"], 4);
+
+    // 10b. Missing version -> exit code 4
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "get", "spec.md", "--version", "99"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let vf_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(vf_err["error"], "not_found");
+    assert_eq!(vf_err["resource"], "version");
+    assert_eq!(vf_err["version"], 99);
+
+    // 10c. Invalid CLI argument -> exit code 2 (clap)
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+
+    // 10d. Tampered chunk -> `verify` returns exit code 5 (integrity_error)
+    {
+        let conn = rusqlite::Connection::open(ws.join(".textcas/store.db")).unwrap();
+        conn.execute(
+            "UPDATE chunks SET data = X'626164' WHERE scope_id = 'acme'",
+            [],
+        )
+        .unwrap();
+    }
+    let out = clean_cmd()
+        .current_dir(&nested)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .args(["--json", "verify", "spec.md", "--version", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5));
+    let int_err: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(int_err["error"], "integrity_error");
+    assert_eq!(int_err["code"], 5);
+}
+
+#[test]
+fn env_vars_and_user_config_and_completions_work() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let xdg = home.join(".config");
+    let cfg_dir = xdg.join("textcas");
+    let cwd = tmp.path().join("anywhere");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    // User-level `~/.config/textcas/config.toml` with FS backend
+    let fs_store = tmp.path().join("global-fs-store");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "backend = \"fs\"\nstore = '{}'\nscope = \"user-default\"\n",
+            fs_store.display()
+        ),
+    )
+    .unwrap();
+
+    let out = clean_cmd()
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["--json", "put", "memo.md", "--text", "hello from user config\n"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let put_user: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(put_user["manifest"]["scope_id"], "user-default");
+    assert!(fs_store.join("scopes").is_dir());
+
+    // Environment variables override user config (`TEXTCAS_STORE` / `TEXTCAS_BACKEND` / `TEXTCAS_SCOPE`)
+    let env_db = tmp.path().join("env.db");
+    let out = clean_cmd()
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("TEXTCAS_BACKEND", "sqlite")
+        .env("TEXTCAS_STORE", env_db.to_str().unwrap())
+        .env("TEXTCAS_SCOPE", "env-team")
+        .args(["--json", "put", "env-doc.md", "--text", "hello from env\n"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let put_env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(put_env["manifest"]["scope_id"], "env-team");
+    assert!(env_db.is_file());
+
+    // Completions work without any workspace for bash, zsh, and fish
+    for (shell, marker) in [
+        ("bash", "_textcas_completions"),
+        ("zsh", "#compdef textcas"),
+        ("fish", "complete -c textcas"),
+    ] {
+        let out = clean_cmd()
+            .current_dir(&cwd)
+            .env("HOME", tmp.path().join("empty-home"))
+            .env("XDG_CONFIG_HOME", tmp.path().join("empty-xdg"))
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "completions {shell} failed");
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains(marker), "{shell} missing {marker}");
+        assert!(script.contains("diff-draft"), "{shell} missing diff-draft");
+        assert!(script.contains("stats"), "{shell} missing stats");
+    }
+
+    // Without `postgres` feature, passing postgres:// URI gives clear actionable error.
+    #[cfg(not(feature = "postgres"))]
+    {
+        let out = clean_cmd()
+            .current_dir(&cwd)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .args([
+                "--json",
+                "--store",
+                "postgres://user:pass@localhost:5432/textcas",
+                "ls",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], "feature_disabled");
+        assert!(err["message"].as_str().unwrap().contains("--features postgres"));
     }
 }

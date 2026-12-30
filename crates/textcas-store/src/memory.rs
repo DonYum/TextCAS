@@ -9,7 +9,8 @@ use textcas_core::{
 
 use crate::error::StoreError;
 use crate::traits::{
-    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ManifestDraft, ManifestStore,
+    normalize_chunks_for_write, AppendResult, ChunkKey, ChunkStore, ChunkStoreStats,
+    DocumentSummary, ManifestDraft, ManifestStore,
 };
 
 #[derive(Debug, Default)]
@@ -101,6 +102,26 @@ impl ChunkStore for InMemoryStore {
         Ok(guard
             .chunks
             .contains_key(&ChunkKey::new(scope_id, hash.clone())))
+    }
+
+    async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let mut unique_chunks = 0u64;
+        let mut stored_bytes = 0u64;
+        for (k, v) in &guard.chunks {
+            if k.scope_id == scope_id {
+                unique_chunks += 1;
+                stored_bytes += v.len() as u64;
+            }
+        }
+        Ok(ChunkStoreStats {
+            unique_chunks,
+            stored_bytes,
+        })
     }
 }
 
@@ -245,5 +266,36 @@ impl ManifestStore for InMemoryStore {
             }
         }
         Ok(summaries)
+    }
+
+    async fn list_documents(&self, scope_id: &str) -> Result<Vec<DocumentSummary>, StoreError> {
+        validate_identifier("scope_id", scope_id)?;
+        let guard = self
+            .inner
+            .read()
+            .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+        let mut docs = Vec::new();
+        for ((s, doc_id), list) in &guard.manifests {
+            if s != scope_id {
+                continue;
+            }
+            if let Some(latest) = list.last() {
+                latest.validate_structure()?;
+                latest.validate_identity(scope_id, doc_id, None)?;
+                docs.push(DocumentSummary {
+                    scope_id: latest.scope_id.clone(),
+                    doc_id: latest.doc_id.clone(),
+                    latest_version: latest.version,
+                    version_count: list.len() as u64,
+                    total_bytes: latest.total_bytes,
+                    content_hash: latest.content_hash.clone(),
+                    updated_at: latest.created_at.clone(),
+                    author: latest.author.clone(),
+                    message: latest.message.clone(),
+                });
+            }
+        }
+        docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+        Ok(docs)
     }
 }
