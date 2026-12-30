@@ -1,6 +1,10 @@
 //! PostgreSQL reference store. Install spec/postgres.sql before connecting.
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -10,7 +14,7 @@ use textcas_core::{
     validate_identifier, verify_chunk, verify_manifest_integrity, ChunkHash, ChunkPayload,
     CoreError, HashAlg, Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION,
 };
-use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Transaction};
+use tokio_postgres::{Config, GenericClient, IsolationLevel, NoTls, Row, Statement, Transaction};
 
 use crate::time::{
     sub_duration, system_time_to_unix_nanos, unix_nanos_to_system_time, utc_now_rfc3339,
@@ -29,6 +33,213 @@ use crate::{
 /// lock; GC takes an exclusive lock on the same key across mark, strict tree validation, and sweep.
 const SCOPE_GC_LOCK_NS: i32 = 0x5443_4743;
 
+const SQL_LOCK_SCOPE_SHARED: &str = "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))";
+const SQL_LOCK_SCOPE_EXCLUSIVE: &str = "SELECT pg_advisory_xact_lock($1, hashtext($2))";
+const SQL_LOCK_DOCUMENT: &str = "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))";
+const SQL_MAX_VERSION: &str =
+    "SELECT COALESCE(MAX(version), 0) FROM textcas_manifests WHERE scope_id = $1 AND doc_id = $2";
+const SQL_FETCH_MANIFEST: &str =
+    "SELECT version, manifest::text FROM textcas_manifests
+     WHERE scope_id = $1 AND doc_id = $2 AND ($3::bigint IS NULL OR version = $3)
+     ORDER BY version DESC LIMIT 1";
+const SQL_FETCH_LATEST_MANIFEST: &str =
+    "SELECT version, manifest::text FROM textcas_manifests
+     WHERE scope_id = $1 AND doc_id = $2
+     ORDER BY version DESC LIMIT 1";
+const SQL_READ_CHUNKS: &str =
+    "SELECT hash, size, body FROM textcas_chunks
+     WHERE scope_id = $1 AND hash = ANY($2)";
+const SQL_INSERT_CHUNKS: &str =
+    "INSERT INTO textcas_chunks (scope_id, hash, size, body)
+     SELECT $1, h, octet_length(b), b FROM unnest($2::text[], $3::bytea[]) AS t(h,b)
+     ORDER BY h COLLATE \"C\" ON CONFLICT (scope_id, hash) DO NOTHING";
+const SQL_INSERT_MANIFEST: &str =
+    "INSERT INTO textcas_manifests
+     (scope_id, doc_id, version, parent_version, restored_from, manifest)
+     VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)";
+const SQL_HAS_CHUNK: &str = "SELECT 1 FROM textcas_chunks WHERE scope_id = $1 AND hash = $2";
+const SQL_CHUNK_STATS: &str =
+    "SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint
+     FROM textcas_chunks WHERE scope_id = $1";
+const SQL_LIST_MANIFESTS: &str =
+    "SELECT version, manifest::text FROM textcas_manifests
+     WHERE scope_id = $1 AND doc_id = $2 ORDER BY version";
+
+/// Polls two futures in strict lexical order (`f1` before `f2`) so `tokio-postgres`
+/// enqueues their extended-query wire messages in deterministic FIFO order on the connection.
+/// Waits for all started futures to complete before returning the first error so the
+/// connection never has unconsumed pipeline responses.
+struct OrderedPipeline2<F1, F2, T1, T2, E> {
+    f1: Option<F1>,
+    f2: Option<F2>,
+    r1: Option<T1>,
+    r2: Option<T2>,
+    err: Option<E>,
+    _marker: PhantomData<E>,
+}
+
+impl<F1, F2, T1, T2, E> OrderedPipeline2<F1, F2, T1, T2, E> {
+    fn new(f1: F1, f2: F2) -> Self {
+        Self {
+            f1: Some(f1),
+            f2: Some(f2),
+            r1: None,
+            r2: None,
+            err: None,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<F1, F2, T1, T2, E> Future for OrderedPipeline2<F1, F2, T1, T2, E>
+where
+    F1: Future<Output = std::result::Result<T1, E>> + Unpin,
+    F2: Future<Output = std::result::Result<T2, E>> + Unpin,
+    T1: Unpin,
+    T2: Unpin,
+    E: Unpin,
+{
+    type Output = std::result::Result<(T1, T2), E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(f) = this.f1.as_mut() {
+            if let Poll::Ready(res) = Pin::new(f).poll(cx) {
+                this.f1 = None;
+                match res {
+                    Ok(v) => this.r1 = Some(v),
+                    Err(e) => {
+                        if this.err.is_none() {
+                            this.err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = this.f2.as_mut() {
+            if let Poll::Ready(res) = Pin::new(f).poll(cx) {
+                this.f2 = None;
+                match res {
+                    Ok(v) => this.r2 = Some(v),
+                    Err(e) => {
+                        if this.err.is_none() {
+                            this.err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if this.f1.is_none() && this.f2.is_none() {
+            if let Some(e) = this.err.take() {
+                Poll::Ready(Err(e))
+            } else {
+                Poll::Ready(Ok((this.r1.take().unwrap(), this.r2.take().unwrap())))
+            }
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Polls three futures in strict lexical order (`f1` -> `f2` -> `f3`) so `tokio-postgres`
+/// enqueues their extended-query wire messages in deterministic FIFO order on the connection.
+/// PostgreSQL executes each statement strictly sequentially, giving every statement its own
+/// fresh `READ COMMITTED` snapshot after preceding statements (and advisory locks) finish.
+struct OrderedPipeline3<F1, F2, F3, T1, T2, T3, E> {
+    f1: Option<F1>,
+    f2: Option<F2>,
+    f3: Option<F3>,
+    r1: Option<T1>,
+    r2: Option<T2>,
+    r3: Option<T3>,
+    err: Option<E>,
+    _marker: PhantomData<E>,
+}
+
+impl<F1, F2, F3, T1, T2, T3, E> OrderedPipeline3<F1, F2, F3, T1, T2, T3, E> {
+    fn new(f1: F1, f2: F2, f3: F3) -> Self {
+        Self {
+            f1: Some(f1),
+            f2: Some(f2),
+            f3: Some(f3),
+            r1: None,
+            r2: None,
+            r3: None,
+            err: None,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<F1, F2, F3, T1, T2, T3, E> Future for OrderedPipeline3<F1, F2, F3, T1, T2, T3, E>
+where
+    F1: Future<Output = std::result::Result<T1, E>> + Unpin,
+    F2: Future<Output = std::result::Result<T2, E>> + Unpin,
+    F3: Future<Output = std::result::Result<T3, E>> + Unpin,
+    T1: Unpin,
+    T2: Unpin,
+    T3: Unpin,
+    E: Unpin,
+{
+    type Output = std::result::Result<(T1, T2, T3), E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Some(f) = this.f1.as_mut() {
+            if let Poll::Ready(res) = Pin::new(f).poll(cx) {
+                this.f1 = None;
+                match res {
+                    Ok(v) => this.r1 = Some(v),
+                    Err(e) => {
+                        if this.err.is_none() {
+                            this.err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = this.f2.as_mut() {
+            if let Poll::Ready(res) = Pin::new(f).poll(cx) {
+                this.f2 = None;
+                match res {
+                    Ok(v) => this.r2 = Some(v),
+                    Err(e) => {
+                        if this.err.is_none() {
+                            this.err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(f) = this.f3.as_mut() {
+            if let Poll::Ready(res) = Pin::new(f).poll(cx) {
+                this.f3 = None;
+                match res {
+                    Ok(v) => this.r3 = Some(v),
+                    Err(e) => {
+                        if this.err.is_none() {
+                            this.err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if this.f1.is_none() && this.f2.is_none() && this.f3.is_none() {
+            if let Some(e) = this.err.take() {
+                Poll::Ready(Err(e))
+            } else {
+                Poll::Ready(Ok((
+                    this.r1.take().unwrap(),
+                    this.r2.take().unwrap(),
+                    this.r3.take().unwrap(),
+                )))
+            }
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct PostgresStore {
     pool: Pool,
@@ -42,7 +253,7 @@ impl PostgresStore {
     pub async fn connect(url: &str) -> Result<Self> {
         let config = url.parse::<Config>()?;
         let pool = Pool::builder(Manager::new(config, NoTls))
-            .max_size(16)
+            .max_size(32)
             .build()
             .map_err(|e| StoreError::Internal(e.to_string()))?;
         Self::from_pool(pool).await
@@ -85,21 +296,15 @@ impl PostgresStore {
 
 async fn lock_scope_shared(tx: &Transaction<'_>, scope: &str) -> Result<()> {
     validate_identifier("scope_id", scope)?;
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock_shared($1, hashtext($2))",
-        &[&SCOPE_GC_LOCK_NS, &scope],
-    )
-    .await?;
+    tx.query_one(SQL_LOCK_SCOPE_SHARED, &[&SCOPE_GC_LOCK_NS, &scope])
+        .await?;
     Ok(())
 }
 
 async fn lock_scope_exclusive(tx: &Transaction<'_>, scope: &str) -> Result<()> {
     validate_identifier("scope_id", scope)?;
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-        &[&SCOPE_GC_LOCK_NS, &scope],
-    )
-    .await?;
+    tx.query_one(SQL_LOCK_SCOPE_EXCLUSIVE, &[&SCOPE_GC_LOCK_NS, &scope])
+        .await?;
     Ok(())
 }
 
@@ -113,60 +318,8 @@ fn bigint(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| CoreError::InvalidVersion(n).into())
 }
 
-async fn lock_document(
-    tx: &Transaction<'_>,
-    scope: &str,
-    doc: &str,
-    expected: Option<u64>,
-) -> Result<i64> {
-    identity(scope, doc)?;
-    tx.query_one(
-        "SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))",
-        &[&scope, &doc],
-    )
-    .await?;
-    // Take a fresh READ COMMITTED snapshot after any wait for the previous writer.
-    let latest: i64 = tx
-        .query_one(
-            "SELECT COALESCE(MAX(version), 0) FROM textcas_manifests
-         WHERE scope_id = $1 AND doc_id = $2",
-            &[&scope, &doc],
-        )
-        .await?
-        .try_get(0)?;
-    if let Some(expected) = expected {
-        if expected != latest as u64 {
-            return Err(StoreError::VersionConflict {
-                scope_id: scope.into(),
-                doc_id: doc.into(),
-                expected,
-                actual: latest as u64,
-            });
-        }
-    }
-    latest
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Internal("version overflow".into()))
-}
-
-async fn read_chunks(
-    db: &(impl GenericClient + Sync),
-    scope: &str,
-    hashes: &[ChunkHash],
-) -> Result<HashMap<ChunkHash, Vec<u8>>> {
-    validate_identifier("scope_id", scope)?;
-    let mut result = HashMap::new();
-    if hashes.is_empty() {
-        return Ok(result);
-    }
-    let keys: Vec<_> = hashes.iter().map(ChunkHash::as_str).collect();
-    let rows = db
-        .query(
-            "SELECT hash, size, body FROM textcas_chunks
-                         WHERE scope_id = $1 AND hash = ANY($2)",
-            &[&scope, &keys],
-        )
-        .await?;
+fn decode_chunk_rows(rows: Vec<Row>) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+    let mut result = HashMap::with_capacity(rows.len());
     for row in rows {
         let hash = ChunkHash::parse(row.try_get::<_, String>(0)?)?;
         let size: i64 = row.try_get(1)?;
@@ -186,20 +339,61 @@ async fn read_chunks(
     Ok(result)
 }
 
-async fn verify_stored(db: &(impl GenericClient + Sync), m: &Manifest) -> Result<()> {
-    let mut bodies = HashMap::new();
+async fn read_chunks_with_stmt(
+    db: &(impl GenericClient + Sync),
+    stmt: &Statement,
+    scope: &str,
+    hashes: &[ChunkHash],
+) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+    validate_identifier("scope_id", scope)?;
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: Vec<_> = hashes.iter().map(ChunkHash::as_str).collect();
+    let rows = db.query(stmt, &[&scope, &keys]).await?;
+    decode_chunk_rows(rows)
+}
+
+async fn read_chunks(
+    db: &(impl GenericClient + Sync),
+    scope: &str,
+    hashes: &[ChunkHash],
+) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+    validate_identifier("scope_id", scope)?;
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: Vec<_> = hashes.iter().map(ChunkHash::as_str).collect();
+    let rows = db.query(SQL_READ_CHUNKS, &[&scope, &keys]).await?;
+    decode_chunk_rows(rows)
+}
+
+async fn verify_stored_with_bodies(
+    db: &(impl GenericClient + Sync),
+    stmt_read_chunks: Option<&Statement>,
+    m: &Manifest,
+    mut bodies: HashMap<ChunkHash, Vec<u8>>,
+) -> Result<()> {
     loop {
         let keys = missing_chunks(m, &bodies)?;
         if keys.is_empty() {
             break;
         }
-        bodies.extend(read_chunks(db, &m.scope_id, &keys).await?);
+        let fetched = match stmt_read_chunks {
+            Some(stmt) => read_chunks_with_stmt(db, stmt, &m.scope_id, &keys).await?,
+            None => read_chunks(db, &m.scope_id, &keys).await?,
+        };
+        bodies.extend(fetched);
         if let Some(hash) = keys.into_iter().find(|h| !bodies.contains_key(h)) {
             return Err(CoreError::MissingChunk { hash }.into());
         }
     }
     verify_manifest_integrity(m, &bodies)?;
     Ok(())
+}
+
+async fn verify_stored(db: &(impl GenericClient + Sync), m: &Manifest) -> Result<()> {
+    verify_stored_with_bodies(db, None, m, HashMap::new()).await
 }
 
 async fn write_chunks(
@@ -220,12 +414,7 @@ async fn write_chunks(
         bodies.push(crate::codec::encode(&c.bytes, compress)?);
     }
     let inserted = tx
-        .execute(
-            "INSERT INTO textcas_chunks (scope_id, hash, size, body)
-         SELECT $1, h, octet_length(b), b FROM unnest($2::text[], $3::bytea[]) AS t(h,b)
-         ORDER BY h COLLATE \"C\" ON CONFLICT (scope_id, hash) DO NOTHING",
-            &[&scope, &keys, &bodies],
-        )
+        .execute(SQL_INSERT_CHUNKS, &[&scope, &keys, &bodies])
         .await?;
     Ok(inserted as usize)
 }
@@ -245,28 +434,51 @@ impl ChunkStore for PostgresStore {
         chunks: &[ChunkPayload],
         compress: bool,
     ) -> Result<usize> {
+        validate_identifier("scope_id", scope)?;
+        let normalized = crate::normalize_chunks_for_write(chunks)?;
+        let mut encoded_bodies = Vec::with_capacity(normalized.len());
+        for c in &normalized {
+            encoded_bodies.push(crate::codec::encode(&c.bytes, compress)?);
+        }
+
         let mut db = self.client().await?;
+        let st_scope = db.prepare_cached(SQL_LOCK_SCOPE_SHARED).await?;
+        let st_ins = db.prepare_cached(SQL_INSERT_CHUNKS).await?;
+        let st_read = db.prepare_cached(SQL_READ_CHUNKS).await?;
+
         let tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        lock_scope_shared(&tx, scope).await?;
-        let count = write_chunks(&tx, scope, chunks, compress).await?;
-        // A conflicting insert may have committed after the INSERT snapshot. Read in
-        // a new statement and verify every reused body before publishing a version.
-        if count < chunks.len() {
-            let hashes: Vec<_> = chunks.iter().map(|c| c.hash.clone()).collect();
-            let stored = read_chunks(&*tx, scope, &hashes).await?;
-            for c in chunks {
-                if !stored.contains_key(&c.hash) {
-                    return Err(CoreError::MissingChunk {
-                        hash: c.hash.clone(),
+
+        let count = if normalized.is_empty() {
+            tx.query_one(&st_scope, &[&SCOPE_GC_LOCK_NS, &scope]).await?;
+            0
+        } else {
+            let keys: Vec<&str> = normalized.iter().map(|c| c.hash.as_str()).collect();
+            let (_, inserted) = OrderedPipeline2::new(
+                Box::pin(tx.query_one(&st_scope, &[&SCOPE_GC_LOCK_NS, &scope])),
+                Box::pin(tx.execute(&st_ins, &[&scope, &keys, &encoded_bodies])),
+            )
+            .await?;
+            let count = inserted as usize;
+            // A conflicting insert may have committed after the INSERT snapshot. Read in
+            // a new statement and verify every reused body before publishing a version.
+            if count < normalized.len() {
+                let hashes: Vec<_> = normalized.iter().map(|c| c.hash.clone()).collect();
+                let stored = read_chunks_with_stmt(&*tx, &st_read, scope, &hashes).await?;
+                for c in &normalized {
+                    if !stored.contains_key(&c.hash) {
+                        return Err(CoreError::MissingChunk {
+                            hash: c.hash.clone(),
+                        }
+                        .into());
                     }
-                    .into());
                 }
             }
-        }
+            count
+        };
         tx.commit().await?;
         Ok(count)
     }
@@ -276,18 +488,21 @@ impl ChunkStore for PostgresStore {
         scope: &str,
         hashes: &[ChunkHash],
     ) -> Result<HashMap<ChunkHash, Vec<u8>>> {
+        validate_identifier("scope_id", scope)?;
+        if hashes.is_empty() {
+            return Ok(HashMap::new());
+        }
         let db = self.client().await?;
-        read_chunks(&**db, scope, hashes).await
+        let stmt = db.prepare_cached(SQL_READ_CHUNKS).await?;
+        read_chunks_with_stmt(&**db, &stmt, scope, hashes).await
     }
 
     async fn has_chunk(&self, scope: &str, hash: &ChunkHash) -> Result<bool> {
         validate_identifier("scope_id", scope)?;
         let db = self.client().await?;
+        let stmt = db.prepare_cached(SQL_HAS_CHUNK).await?;
         Ok(db
-            .query_opt(
-                "SELECT 1 FROM textcas_chunks WHERE scope_id = $1 AND hash = $2",
-                &[&scope, &hash.as_str()],
-            )
+            .query_opt(&stmt, &[&scope, &hash.as_str()])
             .await?
             .is_some())
     }
@@ -295,13 +510,8 @@ impl ChunkStore for PostgresStore {
     async fn chunk_stats(&self, scope: &str) -> Result<ChunkStoreStats> {
         validate_identifier("scope_id", scope)?;
         let db = self.client().await?;
-        let row = db
-            .query_one(
-                "SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint
-                 FROM textcas_chunks WHERE scope_id = $1",
-                &[&scope],
-            )
-            .await?;
+        let stmt = db.prepare_cached(SQL_CHUNK_STATS).await?;
+        let row = db.query_one(&stmt, &[&scope]).await?;
         let count: i64 = row.try_get(0)?;
         let bytes: i64 = row.try_get(1)?;
         Ok(ChunkStoreStats {
@@ -336,18 +546,40 @@ async fn fetch(
 ) -> Result<Option<Manifest>> {
     identity(scope, doc)?;
     let version = version.map(bigint).transpose()?;
-    db.query_opt(
-        "SELECT version, manifest::text FROM textcas_manifests
-         WHERE scope_id = $1 AND doc_id = $2 AND ($3::bigint IS NULL OR version = $3)
-         ORDER BY version DESC LIMIT 1",
-        &[&scope, &doc, &version],
-    )
-    .await?
-    .map(|r| decode(r, scope, doc))
-    .transpose()
+    db.query_opt(SQL_FETCH_MANIFEST, &[&scope, &doc, &version])
+        .await?
+        .map(|r| decode(r, scope, doc))
+        .transpose()
 }
 
-async fn insert(tx: &Transaction<'_>, draft: ManifestDraft, next: i64) -> Result<Manifest> {
+fn check_expected_version(
+    scope: &str,
+    doc: &str,
+    latest: i64,
+    expected: Option<u64>,
+) -> Result<i64> {
+    if let Some(expected) = expected {
+        if expected != latest as u64 {
+            return Err(StoreError::VersionConflict {
+                scope_id: scope.into(),
+                doc_id: doc.into(),
+                expected,
+                actual: latest as u64,
+            });
+        }
+    }
+    latest
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Internal("version overflow".into()))
+}
+
+async fn insert_with_stmts(
+    tx: &Transaction<'_>,
+    st_read_chunks: &Statement,
+    st_ins_manifest: &Statement,
+    draft: ManifestDraft,
+    next: i64,
+) -> Result<Manifest> {
     let parent = (next > 1).then_some(next - 1);
     let m = Manifest {
         schema: SCHEMA_VERSION,
@@ -367,19 +599,18 @@ async fn insert(tx: &Transaction<'_>, draft: ManifestDraft, next: i64) -> Result
     m.validate_structure()?;
     // The fresh snapshot includes any insert we waited for on conflict.
     // Verify reused bodies together with all other references before publication.
-    verify_stored(tx, &m).await?;
+    verify_stored_with_bodies(tx, Some(st_read_chunks), &m, HashMap::new()).await?;
     let restored = m.restored_from.map(bigint).transpose()?;
+    let manifest_json = serde_json::to_string(&m)?;
     tx.execute(
-        "INSERT INTO textcas_manifests
-         (scope_id, doc_id, version, parent_version, restored_from, manifest)
-         VALUES ($1, $2, $3, $4, $5, $6::text::jsonb)",
+        st_ins_manifest,
         &[
             &m.scope_id,
             &m.doc_id,
             &next,
             &parent,
             &restored,
-            &serde_json::to_string(&m)?,
+            &manifest_json,
         ],
     )
     .await?;
@@ -397,22 +628,75 @@ impl AtomicWriter for PostgresStore {
         chunks: &[ChunkPayload],
         compress: bool,
     ) -> Result<SaveResult> {
+        identity(&draft.scope_id, &draft.doc_id)?;
+        // Validate, deduplicate, and sort chunks in ascending hash order BEFORE acquiring DB locks.
+        let normalized = crate::normalize_chunks_for_write(chunks)?;
+
         let mut db = self.client().await?;
+        let st_scope = db.prepare_cached(SQL_LOCK_SCOPE_SHARED).await?;
+        let st_doc = db.prepare_cached(SQL_LOCK_DOCUMENT).await?;
+        let st_max_or_latest = if draft.skip_if_unchanged {
+            db.prepare_cached(SQL_FETCH_LATEST_MANIFEST).await?
+        } else {
+            db.prepare_cached(SQL_MAX_VERSION).await?
+        };
+        let st_ins_chunks = db.prepare_cached(SQL_INSERT_CHUNKS).await?;
+        let st_read_chunks = db.prepare_cached(SQL_READ_CHUNKS).await?;
+        let st_ins_manifest = db.prepare_cached(SQL_INSERT_MANIFEST).await?;
+
         let tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        lock_scope_shared(&tx, &draft.scope_id).await?;
-        let next =
-            lock_document(&tx, &draft.scope_id, &draft.doc_id, draft.expected_version).await?;
+
+        // Wave 1 (1 RTT): strict FIFO order:
+        //   1) shared scope lock (serializes with GC on `scope_id`)
+        //   2) exclusive per-document lock
+        //   3) fresh READ COMMITTED snapshot version read AFTER acquiring both locks.
+        let (next, latest_manifest) = if draft.skip_if_unchanged {
+            let (_, _, maybe_row) = OrderedPipeline3::new(
+                Box::pin(tx.query_one(&st_scope, &[&SCOPE_GC_LOCK_NS, &draft.scope_id])),
+                Box::pin(tx.query_one(&st_doc, &[&draft.scope_id, &draft.doc_id])),
+                Box::pin(tx.query_opt(&st_max_or_latest, &[&draft.scope_id, &draft.doc_id])),
+            )
+            .await?;
+            let existing = maybe_row
+                .map(|r| decode(r, &draft.scope_id, &draft.doc_id))
+                .transpose()?;
+            let latest = existing.as_ref().map(|m| m.version as i64).unwrap_or(0);
+            let next = check_expected_version(
+                &draft.scope_id,
+                &draft.doc_id,
+                latest,
+                draft.expected_version,
+            )?;
+            (next, existing)
+        } else {
+            let (_, _, max_row) = OrderedPipeline3::new(
+                Box::pin(tx.query_one(&st_scope, &[&SCOPE_GC_LOCK_NS, &draft.scope_id])),
+                Box::pin(tx.query_one(&st_doc, &[&draft.scope_id, &draft.doc_id])),
+                Box::pin(tx.query_one(&st_max_or_latest, &[&draft.scope_id, &draft.doc_id])),
+            )
+            .await?;
+            let latest: i64 = max_row.try_get(0)?;
+            let next = check_expected_version(
+                &draft.scope_id,
+                &draft.doc_id,
+                latest,
+                draft.expected_version,
+            )?;
+            (next, None)
+        };
+
         if draft.skip_if_unchanged && next > 1 {
-            if let Some(m) = fetch(&*tx, &draft.scope_id, &draft.doc_id, None).await? {
+            if let Some(m) = latest_manifest {
                 if m.hash_alg == draft.hash_alg
                     && m.total_bytes == draft.total_bytes
                     && m.content_hash == draft.content_hash
                 {
-                    verify_stored(&*tx, &m).await?;
+                    verify_stored_with_bodies(&*tx, Some(&st_read_chunks), &m, HashMap::new())
+                        .await?;
                     tx.commit().await?;
                     return Ok(SaveResult {
                         manifest: m,
@@ -423,13 +707,110 @@ impl AtomicWriter for PostgresStore {
                 }
             }
         }
-        let chunks_written = write_chunks(&tx, &draft.scope_id, chunks, compress).await?;
-        let manifest = insert(&tx, draft, next).await?;
+
+        let parent = (next > 1).then_some(next - 1);
+        let m = Manifest {
+            schema: SCHEMA_VERSION,
+            scope_id: draft.scope_id,
+            doc_id: draft.doc_id,
+            version: next as u64,
+            parent_version: parent.map(|p| p as u64),
+            restored_from: draft.restored_from,
+            hash_alg: draft.hash_alg,
+            created_at: draft.created_at,
+            author: draft.author,
+            message: draft.message,
+            total_bytes: draft.total_bytes,
+            content_hash: draft.content_hash,
+            entries: draft.entries,
+        };
+        m.validate_structure()?;
+        let restored = m.restored_from.map(bigint).transpose()?;
+        let manifest_json = serde_json::to_string(&m)?;
+
+        let mut verify_set: BTreeSet<&str> = BTreeSet::new();
+        for c in &normalized {
+            verify_set.insert(c.hash.as_str());
+        }
+        for e in &m.entries {
+            if let ManifestEntry::Chunk { hash, .. } | ManifestEntry::Tree { hash, .. } = e {
+                verify_set.insert(hash.as_str());
+            }
+        }
+        let verify_keys: Vec<&str> = verify_set.into_iter().collect();
+
+        // Wave 2 (1 RTT): strict FIFO order:
+        //   1) INSERT chunks in ascending hash order (ON CONFLICT DO NOTHING)
+        //   2) SELECT chunk bodies in a fresh READ COMMITTED snapshot (sees any concurrent insert
+        //      we waited for on conflict)
+        //   3) INSERT manifest (still uncommitted; rolled back if verification below fails)
+        let (chunks_written, fetched_rows) = if !normalized.is_empty() {
+            let mut keys = Vec::with_capacity(normalized.len());
+            let mut encoded_bodies = Vec::with_capacity(normalized.len());
+            for c in &normalized {
+                keys.push(c.hash.as_str());
+                encoded_bodies.push(crate::codec::encode(&c.bytes, compress)?);
+            }
+            let (inserted, rows, _) = OrderedPipeline3::new(
+                Box::pin(tx.execute(&st_ins_chunks, &[&m.scope_id, &keys, &encoded_bodies])),
+                Box::pin(tx.query(&st_read_chunks, &[&m.scope_id, &verify_keys])),
+                Box::pin(tx.execute(
+                    &st_ins_manifest,
+                    &[
+                        &m.scope_id,
+                        &m.doc_id,
+                        &next,
+                        &parent,
+                        &restored,
+                        &manifest_json,
+                    ],
+                )),
+            )
+            .await?;
+            (inserted as usize, rows)
+        } else if !verify_keys.is_empty() {
+            let (rows, _) = OrderedPipeline2::new(
+                Box::pin(tx.query(&st_read_chunks, &[&m.scope_id, &verify_keys])),
+                Box::pin(tx.execute(
+                    &st_ins_manifest,
+                    &[
+                        &m.scope_id,
+                        &m.doc_id,
+                        &next,
+                        &parent,
+                        &restored,
+                        &manifest_json,
+                    ],
+                )),
+            )
+            .await?;
+            (0, rows)
+        } else {
+            tx.execute(
+                &st_ins_manifest,
+                &[
+                    &m.scope_id,
+                    &m.doc_id,
+                    &next,
+                    &parent,
+                    &restored,
+                    &manifest_json,
+                ],
+            )
+            .await?;
+            (0, Vec::new())
+        };
+
+        // Verify every fetched chunk body and full manifest/tree integrity BEFORE committing.
+        // Any missing or tampered chunk rolls back the entire transaction atomically.
+        let bodies = decode_chunk_rows(fetched_rows)?;
+        verify_stored_with_bodies(&*tx, Some(&st_read_chunks), &m, bodies).await?;
+
         tx.commit().await?;
         Ok(SaveResult {
-            manifest,
+            manifest: m,
             chunks_written,
-            chunks_reused: chunks.len() - chunks_written,
+            chunks_reused: normalized.len().saturating_sub(chunks_written),
             unchanged: false,
         })
     }
@@ -441,16 +822,36 @@ impl AtomicWriter for PostgresStore {
         target: u64,
         opts: SaveOptions,
     ) -> Result<Manifest> {
+        identity(scope, doc)?;
+        let target_i64 = Some(bigint(target)?);
+
         let mut db = self.client().await?;
+        let st_scope = db.prepare_cached(SQL_LOCK_SCOPE_SHARED).await?;
+        let st_doc = db.prepare_cached(SQL_LOCK_DOCUMENT).await?;
+        let st_max = db.prepare_cached(SQL_MAX_VERSION).await?;
+        let st_fetch = db.prepare_cached(SQL_FETCH_MANIFEST).await?;
+        let st_read_chunks = db.prepare_cached(SQL_READ_CHUNKS).await?;
+        let st_ins_manifest = db.prepare_cached(SQL_INSERT_MANIFEST).await?;
+
         let tx = db
             .build_transaction()
             .isolation_level(IsolationLevel::ReadCommitted)
             .start()
             .await?;
-        lock_scope_shared(&tx, scope).await?;
-        let next = lock_document(&tx, scope, doc, opts.expected_version).await?;
-        let m = fetch(&*tx, scope, doc, Some(target))
+        let (_, _, max_row) = OrderedPipeline3::new(
+            Box::pin(tx.query_one(&st_scope, &[&SCOPE_GC_LOCK_NS, &scope])),
+            Box::pin(tx.query_one(&st_doc, &[&scope, &doc])),
+            Box::pin(tx.query_one(&st_max, &[&scope, &doc])),
+        )
+        .await?;
+        let latest: i64 = max_row.try_get(0)?;
+        let next = check_expected_version(scope, doc, latest, opts.expected_version)?;
+
+        let m = tx
+            .query_opt(&st_fetch, &[&scope, &doc, &target_i64])
             .await?
+            .map(|r| decode(r, scope, doc))
+            .transpose()?
             .ok_or_else(|| StoreError::VersionNotFound {
                 scope_id: scope.into(),
                 doc_id: doc.into(),
@@ -472,7 +873,8 @@ impl AtomicWriter for PostgresStore {
             content_hash: m.content_hash,
             entries: m.entries,
         };
-        let result = insert(&tx, draft, next).await?;
+        let result =
+            insert_with_stmts(&tx, &st_read_chunks, &st_ins_manifest, draft, next).await?;
         tx.commit().await?;
         Ok(result)
     }
@@ -497,27 +899,35 @@ impl ManifestStore for PostgresStore {
     }
 
     async fn get_manifest(&self, scope: &str, doc: &str, version: u64) -> Result<Option<Manifest>> {
+        identity(scope, doc)?;
+        let version = Some(bigint(version)?);
         let db = self.client().await?;
-        fetch(&**db, scope, doc, Some(version)).await
+        let stmt = db.prepare_cached(SQL_FETCH_MANIFEST).await?;
+        db.query_opt(&stmt, &[&scope, &doc, &version])
+            .await?
+            .map(|r| decode(r, scope, doc))
+            .transpose()
     }
 
     async fn get_latest_manifest(&self, scope: &str, doc: &str) -> Result<Option<Manifest>> {
+        identity(scope, doc)?;
         let db = self.client().await?;
-        fetch(&**db, scope, doc, None).await
+        let stmt = db.prepare_cached(SQL_FETCH_LATEST_MANIFEST).await?;
+        db.query_opt(&stmt, &[&scope, &doc])
+            .await?
+            .map(|r| decode(r, scope, doc))
+            .transpose()
     }
 
     async fn list_manifests(&self, scope: &str, doc: &str) -> Result<Vec<VersionSummary>> {
         identity(scope, doc)?;
         let db = self.client().await?;
-        db.query(
-            "SELECT version, manifest::text FROM textcas_manifests
-                  WHERE scope_id = $1 AND doc_id = $2 ORDER BY version",
-            &[&scope, &doc],
-        )
-        .await?
-        .into_iter()
-        .map(|r| Ok(decode(r, scope, doc)?.summary()))
-        .collect()
+        let stmt = db.prepare_cached(SQL_LIST_MANIFESTS).await?;
+        db.query(&stmt, &[&scope, &doc])
+            .await?
+            .into_iter()
+            .map(|r| Ok(decode(r, scope, doc)?.summary()))
+            .collect()
     }
 
     async fn list_documents(&self, scope: &str) -> Result<Vec<DocumentSummary>> {
@@ -712,40 +1122,41 @@ impl AtomicGc for PostgresStore {
             });
         }
 
-        let deleted_rows = match cutoff {
+        let summary_row = match cutoff {
             Some(cut) => {
                 let cutoff_time = unix_nanos_to_system_time(cut);
-                tx.query(
-                    "DELETE FROM textcas_chunks
-                     WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
-                     RETURNING size",
+                tx.query_one(
+                    "WITH deleted AS (
+                         DELETE FROM textcas_chunks
+                         WHERE scope_id = $1 AND hash = ANY($2) AND created_at <= $3
+                         RETURNING size
+                     )
+                     SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint FROM deleted",
                     &[&scope, &candidate_hashes, &cutoff_time],
                 )
                 .await?
             }
             None => {
-                tx.query(
-                    "DELETE FROM textcas_chunks
-                     WHERE scope_id = $1 AND hash = ANY($2)
-                     RETURNING size",
+                tx.query_one(
+                    "WITH deleted AS (
+                         DELETE FROM textcas_chunks
+                         WHERE scope_id = $1 AND hash = ANY($2)
+                         RETURNING size
+                     )
+                     SELECT COUNT(*)::bigint, COALESCE(SUM(size), 0)::bigint FROM deleted",
                     &[&scope, &candidate_hashes],
                 )
                 .await?
             }
         };
-        let mut reclaimed_chunks = 0u64;
-        let mut reclaimed_bytes = 0u64;
-        for row in deleted_rows {
-            let size: i64 = row.try_get(0)?;
-            reclaimed_chunks += 1;
-            reclaimed_bytes += size.max(0) as u64;
-        }
+        let reclaimed_chunks: i64 = summary_row.try_get(0)?;
+        let reclaimed_bytes: i64 = summary_row.try_get(1)?;
         tx.commit().await?;
         Ok(GcReport {
             scanned_manifests,
             reachable_chunks,
-            reclaimed_chunks,
-            reclaimed_bytes,
+            reclaimed_chunks: reclaimed_chunks.max(0) as u64,
+            reclaimed_bytes: reclaimed_bytes.max(0) as u64,
             dry_run: false,
         })
     }

@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
-use similar::{capture_diff_slices, Algorithm, ChangeTag, DiffOp, TextDiff};
+use similar::{capture_diff_slices, group_diff_ops, Algorithm, DiffOp};
 
 use crate::chunker::{chunk_text, ChunkConfig};
 use crate::error::CoreError;
@@ -325,19 +326,113 @@ fn align_entries(
     new_entries: &[ManifestEntry],
     collect_new_chunks: bool,
 ) -> Result<DiffPlan, CoreError> {
-    let old_sigs: Vec<_> = old_entries
-        .iter()
-        .map(|e| entry_signature(alg, e))
-        .collect();
-    let new_sigs: Vec<_> = new_entries
-        .iter()
-        .map(|e| entry_signature(alg, e))
-        .collect();
-
     let old_offsets = compute_byte_offsets(old_entries);
     let new_offsets = compute_byte_offsets(new_entries);
 
-    let ops = capture_diff_slices(Algorithm::Patience, &old_sigs, &new_sigs);
+    // Fast-skip exact identical prefix/suffix entries without computing signatures or running Patience.
+    let mut prefix = 0usize;
+    let min_len = old_entries.len().min(new_entries.len());
+    while prefix < min_len && old_entries[prefix] == new_entries[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < min_len
+        && old_entries[old_entries.len() - 1 - suffix]
+            == new_entries[new_entries.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid_end = old_entries.len() - suffix;
+    let new_mid_end = new_entries.len() - suffix;
+
+    let mut ops = Vec::new();
+    if prefix > 0 {
+        ops.push(DiffOp::Equal {
+            old_index: 0,
+            new_index: 0,
+            len: prefix,
+        });
+    }
+
+    if prefix < old_mid_end || prefix < new_mid_end {
+        if prefix == old_mid_end {
+            ops.push(DiffOp::Insert {
+                old_index: prefix,
+                new_index: prefix,
+                new_len: new_mid_end - prefix,
+            });
+        } else if prefix == new_mid_end {
+            ops.push(DiffOp::Delete {
+                old_index: prefix,
+                old_len: old_mid_end - prefix,
+                new_index: prefix,
+            });
+        } else {
+            let old_sigs: Vec<_> = old_entries[prefix..old_mid_end]
+                .iter()
+                .map(|e| entry_signature(alg, e))
+                .collect();
+            let new_sigs: Vec<_> = new_entries[prefix..new_mid_end]
+                .iter()
+                .map(|e| entry_signature(alg, e))
+                .collect();
+            for op in capture_diff_slices(Algorithm::Patience, &old_sigs, &new_sigs) {
+                let shifted = match op {
+                    DiffOp::Equal {
+                        old_index,
+                        new_index,
+                        len,
+                    } => DiffOp::Equal {
+                        old_index: old_index + prefix,
+                        new_index: new_index + prefix,
+                        len,
+                    },
+                    DiffOp::Delete {
+                        old_index,
+                        old_len,
+                        new_index,
+                    } => DiffOp::Delete {
+                        old_index: old_index + prefix,
+                        old_len,
+                        new_index: new_index + prefix,
+                    },
+                    DiffOp::Insert {
+                        old_index,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Insert {
+                        old_index: old_index + prefix,
+                        new_index: new_index + prefix,
+                        new_len,
+                    },
+                    DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Replace {
+                        old_index: old_index + prefix,
+                        old_len,
+                        new_index: new_index + prefix,
+                        new_len,
+                    },
+                };
+                push_coalesced_op(&mut ops, shifted);
+            }
+        }
+    }
+
+    if suffix > 0 {
+        push_coalesced_op(
+            &mut ops,
+            DiffOp::Equal {
+                old_index: old_mid_end,
+                new_index: new_mid_end,
+                len: suffix,
+            },
+        );
+    }
 
     let mut segments = Vec::with_capacity(ops.len());
     let mut required_set = BTreeSet::new();
@@ -1314,22 +1409,26 @@ fn diff_changed_segment(
     added_lines: &mut usize,
     deleted_lines: &mut usize,
 ) {
-    let text_diff = TextDiff::from_lines(old_text, new_text);
-    let old_slice_count = text_diff.old_slices().len();
-    let new_slice_count = text_diff.new_slices().len();
-    let old_line_offsets = compute_line_byte_offsets(old_byte_range.start, text_diff.old_slices());
-    let new_line_offsets = compute_line_byte_offsets(new_byte_range.start, text_diff.new_slices());
+    let old_slices = split_lines_preserving_endings(old_text);
+    let new_slices = split_lines_preserving_endings(new_text);
+    let old_slice_count = old_slices.len();
+    let new_slice_count = new_slices.len();
 
-    // Clamp context radius so `similar::utils::group_diff_ops` can never overflow `radius * 2`.
+    let mut line_scratch = DiffScratch::default();
+    let ops = diff_str_slices(&old_slices, &new_slices, &mut line_scratch, true);
+
+    let old_line_offsets = compute_line_byte_offsets(old_byte_range.start, &old_slices);
+    let new_line_offsets = compute_line_byte_offsets(new_byte_range.start, &new_slices);
+
+    // Clamp context radius so `similar::group_diff_ops` can never overflow `radius * 2`.
     let max_effective_radius = old_slice_count.max(new_slice_count).min(usize::MAX / 4);
     let groups: Vec<Vec<DiffOp>> = match options.context_lines {
-        Some(radius) => text_diff.grouped_ops(radius.min(max_effective_radius)),
+        Some(radius) => group_diff_ops(ops, radius.min(max_effective_radius)),
         None => {
-            let ops = text_diff.ops();
             if ops.is_empty() {
                 Vec::new()
             } else {
-                vec![ops.to_vec()]
+                vec![ops]
             }
         }
     };
@@ -1350,28 +1449,69 @@ fn diff_changed_segment(
         let new_line_start_idx = first.new_range().start;
         let new_line_end_idx = last.new_range().end;
 
-        let mut lines = Vec::new();
+        let cap = (old_line_end_idx - old_line_start_idx) + (new_line_end_idx - new_line_start_idx);
+        let mut lines = Vec::with_capacity(cap);
         let mut group_added = 0usize;
         let mut group_deleted = 0usize;
 
         for op in &group {
-            for change in text_diff.iter_changes(op) {
-                let kind = match change.tag() {
-                    ChangeTag::Equal => DiffLineKind::Equal,
-                    ChangeTag::Delete => {
-                        group_deleted += 1;
-                        DiffLineKind::Delete
+            match *op {
+                DiffOp::Equal { old_index, len, .. } => {
+                    for &s in &old_slices[old_index..old_index + len] {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Equal,
+                            text: s.to_string(),
+                            inline_spans: Vec::new(),
+                        });
                     }
-                    ChangeTag::Insert => {
-                        group_added += 1;
-                        DiffLineKind::Insert
+                }
+                DiffOp::Delete {
+                    old_index, old_len, ..
+                } => {
+                    group_deleted += old_len;
+                    for &s in &old_slices[old_index..old_index + old_len] {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Delete,
+                            text: s.to_string(),
+                            inline_spans: Vec::new(),
+                        });
                     }
-                };
-                lines.push(DiffLine {
-                    kind,
-                    text: change.value().to_string(),
-                    inline_spans: Vec::new(),
-                });
+                }
+                DiffOp::Insert {
+                    new_index, new_len, ..
+                } => {
+                    group_added += new_len;
+                    for &s in &new_slices[new_index..new_index + new_len] {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Insert,
+                            text: s.to_string(),
+                            inline_spans: Vec::new(),
+                        });
+                    }
+                }
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => {
+                    group_deleted += old_len;
+                    group_added += new_len;
+                    for &s in &old_slices[old_index..old_index + old_len] {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Delete,
+                            text: s.to_string(),
+                            inline_spans: Vec::new(),
+                        });
+                    }
+                    for &s in &new_slices[new_index..new_index + new_len] {
+                        lines.push(DiffLine {
+                            kind: DiffLineKind::Insert,
+                            text: s.to_string(),
+                            inline_spans: Vec::new(),
+                        });
+                    }
+                }
             }
         }
 
@@ -1432,7 +1572,564 @@ fn diff_changed_segment(
     }
 }
 
+/// Split `text` into lines retaining their trailing line endings (`\r\n`, `\n`, or standalone `\r`),
+/// matching `similar::TextDiff::from_lines` semantics using raw byte scanning.
+fn split_lines_preserving_endings(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    lines.push(&text[last..i + 2]);
+                    i += 2;
+                    last = i;
+                } else {
+                    lines.push(&text[last..i + 1]);
+                    i += 1;
+                    last = i;
+                }
+            }
+            b'\n' => {
+                lines.push(&text[last..i + 1]);
+                i += 1;
+                last = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if last < bytes.len() {
+        lines.push(&text[last..]);
+    }
+    lines
+}
+
+#[derive(Default)]
+struct DiffScratch<'a> {
+    map: HashMap<&'a str, u32>,
+    old_ids: Vec<u32>,
+    new_ids: Vec<u32>,
+    new_freq: Vec<u32>,
+    filt_old_ids: Vec<u32>,
+    filt_old_pos: Vec<usize>,
+    filt_new_ids: Vec<u32>,
+    filt_new_pos: Vec<usize>,
+}
+
+const EXACT_MYERS_AREA_LIMIT: usize = 262_144;
+const HISTOGRAM_MAX_OCCURRENCES: usize = 64;
+
+fn push_coalesced_op(ops: &mut Vec<DiffOp>, op: DiffOp) {
+    match op {
+        DiffOp::Equal { len: 0, .. }
+        | DiffOp::Delete { old_len: 0, .. }
+        | DiffOp::Insert { new_len: 0, .. } => return,
+        DiffOp::Replace {
+            old_len: 0,
+            new_len: 0,
+            ..
+        } => return,
+        _ => {}
+    }
+    if let (
+        Some(DiffOp::Equal {
+            old_index: p_old,
+            new_index: p_new,
+            len: p_len,
+        }),
+        DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        },
+    ) = (ops.last_mut(), op)
+    {
+        if *p_old + *p_len == old_index && *p_new + *p_len == new_index {
+            *p_len += len;
+            return;
+        }
+    }
+    ops.push(op);
+}
+
+fn push_gap_op(
+    ops: &mut Vec<DiffOp>,
+    old_start: usize,
+    old_end: usize,
+    new_start: usize,
+    new_end: usize,
+) {
+    let old_len = old_end - old_start;
+    let new_len = new_end - new_start;
+    match (old_len > 0, new_len > 0) {
+        (true, true) => ops.push(DiffOp::Replace {
+            old_index: old_start,
+            old_len,
+            new_index: new_start,
+            new_len,
+        }),
+        (true, false) => ops.push(DiffOp::Delete {
+            old_index: old_start,
+            old_len,
+            new_index: new_start,
+        }),
+        (false, true) => ops.push(DiffOp::Insert {
+            old_index: old_start,
+            new_index: new_start,
+            new_len,
+        }),
+        (false, false) => {}
+    }
+}
+
+/// Deterministic, exact-reduction sequence diff for lines and inline tokens.
+///
+/// 1. Strips exact common prefix and suffix in `O(min(N, M))`.
+/// 2. Eliminates elements that do not occur on the opposite side (Hunt-Szymanski / GNU diff exact
+///    reduction: such elements cannot belong to any common subsequence).
+/// 3. Runs exact Myers on the reduced `u32` ID slices when the reduced area is within
+///    `EXACT_MYERS_AREA_LIMIT`, or deterministic lowest-frequency histogram anchoring (falling
+///    back to exact Myers on sub-ranges) for very large common-heavy spans.
+fn diff_str_slices<'a>(
+    old: &[&'a str],
+    new: &[&'a str],
+    scratch: &mut DiffScratch<'a>,
+    allow_histogram_anchor: bool,
+) -> Vec<DiffOp> {
+    let min_len = old.len().min(new.len());
+    let mut pfx = 0usize;
+    while pfx < min_len && old[pfx] == new[pfx] {
+        pfx += 1;
+    }
+    let mut sfx = 0usize;
+    while sfx + pfx < min_len && old[old.len() - 1 - sfx] == new[new.len() - 1 - sfx] {
+        sfx += 1;
+    }
+
+    let mut ops = Vec::new();
+    if pfx > 0 {
+        ops.push(DiffOp::Equal {
+            old_index: 0,
+            new_index: 0,
+            len: pfx,
+        });
+    }
+
+    let mid_old = &old[pfx..old.len() - sfx];
+    let mid_new = &new[pfx..new.len() - sfx];
+
+    if mid_old.is_empty() || mid_new.is_empty() {
+        push_gap_op(
+            &mut ops,
+            pfx,
+            pfx + mid_old.len(),
+            pfx,
+            pfx + mid_new.len(),
+        );
+    } else if mid_old.len() <= 8 && mid_new.len() <= 8 {
+        // Tiny middle slices skip hash map construction altogether.
+        for op in capture_diff_slices(Algorithm::Myers, mid_old, mid_new) {
+            let shifted = match op {
+                DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } => DiffOp::Equal {
+                    old_index: old_index + pfx,
+                    new_index: new_index + pfx,
+                    len,
+                },
+                DiffOp::Delete {
+                    old_index,
+                    old_len,
+                    new_index,
+                } => DiffOp::Delete {
+                    old_index: old_index + pfx,
+                    old_len,
+                    new_index: new_index + pfx,
+                },
+                DiffOp::Insert {
+                    old_index,
+                    new_index,
+                    new_len,
+                } => DiffOp::Insert {
+                    old_index: old_index + pfx,
+                    new_index: new_index + pfx,
+                    new_len,
+                },
+                DiffOp::Replace {
+                    old_index,
+                    old_len,
+                    new_index,
+                    new_len,
+                } => DiffOp::Replace {
+                    old_index: old_index + pfx,
+                    old_len,
+                    new_index: new_index + pfx,
+                    new_len,
+                },
+            };
+            push_coalesced_op(&mut ops, shifted);
+        }
+    } else {
+        scratch.map.clear();
+        scratch.old_ids.clear();
+        scratch.new_ids.clear();
+        scratch.new_freq.clear();
+        scratch.filt_old_ids.clear();
+        scratch.filt_old_pos.clear();
+        scratch.filt_new_ids.clear();
+        scratch.filt_new_pos.clear();
+
+        if scratch.map.capacity() < mid_old.len() {
+            scratch.map.reserve(mid_old.len() - scratch.map.capacity());
+        }
+        scratch.old_ids.reserve(mid_old.len());
+        scratch.new_ids.reserve(mid_new.len());
+
+        let mut next_id = 0u32;
+        for &s in mid_old {
+            let id = *scratch.map.entry(s).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            scratch.old_ids.push(id);
+        }
+        scratch.new_freq.resize(next_id as usize, 0);
+
+        for (j, &s) in mid_new.iter().enumerate() {
+            if let Some(&id) = scratch.map.get(s) {
+                scratch.new_freq[id as usize] += 1;
+                scratch.new_ids.push(id);
+                scratch.filt_new_ids.push(id);
+                scratch.filt_new_pos.push(j);
+            } else {
+                scratch.new_ids.push(u32::MAX);
+            }
+        }
+
+        if !scratch.filt_new_ids.is_empty() {
+            for (i, &id) in scratch.old_ids.iter().enumerate() {
+                if scratch.new_freq[id as usize] > 0 {
+                    scratch.filt_old_ids.push(id);
+                    scratch.filt_old_pos.push(i);
+                }
+            }
+        }
+
+        if scratch.filt_old_ids.is_empty() || scratch.filt_new_ids.is_empty() {
+            push_gap_op(
+                &mut ops,
+                pfx,
+                pfx + mid_old.len(),
+                pfx,
+                pfx + mid_new.len(),
+            );
+        } else {
+            let filt_ops = if allow_histogram_anchor
+                && scratch
+                    .filt_old_ids
+                    .len()
+                    .saturating_mul(scratch.filt_new_ids.len())
+                    > EXACT_MYERS_AREA_LIMIT
+            {
+                diff_ids_histogram(&scratch.filt_old_ids, &scratch.filt_new_ids, next_id as usize)
+            } else {
+                capture_diff_slices(
+                    Algorithm::Myers,
+                    &scratch.filt_old_ids,
+                    &scratch.filt_new_ids,
+                )
+            };
+
+            let mut cur_old = 0usize;
+            let mut cur_new = 0usize;
+            for fop in filt_ops {
+                if let DiffOp::Equal {
+                    old_index,
+                    new_index,
+                    len,
+                } = fop
+                {
+                    for t in 0..len {
+                        let old_pos = scratch.filt_old_pos[old_index + t];
+                        let new_pos = scratch.filt_new_pos[new_index + t];
+                        push_gap_op(
+                            &mut ops,
+                            pfx + cur_old,
+                            pfx + old_pos,
+                            pfx + cur_new,
+                            pfx + new_pos,
+                        );
+                        push_coalesced_op(
+                            &mut ops,
+                            DiffOp::Equal {
+                                old_index: pfx + old_pos,
+                                new_index: pfx + new_pos,
+                                len: 1,
+                            },
+                        );
+                        cur_old = old_pos + 1;
+                        cur_new = new_pos + 1;
+                    }
+                }
+            }
+            push_gap_op(
+                &mut ops,
+                pfx + cur_old,
+                pfx + mid_old.len(),
+                pfx + cur_new,
+                pfx + mid_new.len(),
+            );
+        }
+    }
+
+    if sfx > 0 {
+        push_coalesced_op(
+            &mut ops,
+            DiffOp::Equal {
+                old_index: old.len() - sfx,
+                new_index: new.len() - sfx,
+                len: sfx,
+            },
+        );
+    }
+    ops
+}
+
+/// Deterministic histogram-anchored divide-and-conquer for very large common-heavy ID slices.
+/// Repeatedly splits around the longest common run seeded by the lowest-frequency shared ID,
+/// then falls back to exact Myers once sub-ranges fit within `EXACT_MYERS_AREA_LIMIT`.
+fn diff_ids_histogram(old: &[u32], new: &[u32], alphabet_size: usize) -> Vec<DiffOp> {
+    let mut ops = Vec::new();
+    let mut stack: Vec<(usize, usize, usize, usize)> = vec![(0, old.len(), 0, new.len())];
+    let mut old_counts = vec![0u32; alphabet_size];
+    let mut new_counts = vec![0u32; alphabet_size];
+    let mut touched = Vec::new();
+
+    while let Some((mut os, mut oe, mut ns, mut ne)) = stack.pop() {
+        let mut pfx = 0usize;
+        while os + pfx < oe && ns + pfx < ne && old[os + pfx] == new[ns + pfx] {
+            pfx += 1;
+        }
+        if pfx > 0 {
+            push_coalesced_op(
+                &mut ops,
+                DiffOp::Equal {
+                    old_index: os,
+                    new_index: ns,
+                    len: pfx,
+                },
+            );
+            os += pfx;
+            ns += pfx;
+        }
+
+        let mut sfx = 0usize;
+        while oe - sfx > os && ne - sfx > ns && old[oe - 1 - sfx] == new[ne - 1 - sfx] {
+            sfx += 1;
+        }
+        let mid_oe = oe - sfx;
+        let mid_ne = ne - sfx;
+
+        if sfx > 0 {
+            // Defer suffix equal until after middle is emitted by pushing suffix frame first.
+            stack.push((mid_oe, oe, mid_ne, ne));
+            oe = mid_oe;
+            ne = mid_ne;
+        }
+
+        let n = oe - os;
+        let m = ne - ns;
+        if n == 0 || m == 0 {
+            push_gap_op(&mut ops, os, oe, ns, ne);
+            continue;
+        }
+
+        if n.saturating_mul(m) <= EXACT_MYERS_AREA_LIMIT {
+            for op in capture_diff_slices(Algorithm::Myers, &old[os..oe], &new[ns..ne]) {
+                let shifted = match op {
+                    DiffOp::Equal {
+                        old_index,
+                        new_index,
+                        len,
+                    } => DiffOp::Equal {
+                        old_index: os + old_index,
+                        new_index: ns + new_index,
+                        len,
+                    },
+                    DiffOp::Delete {
+                        old_index,
+                        old_len,
+                        new_index,
+                    } => DiffOp::Delete {
+                        old_index: os + old_index,
+                        old_len,
+                        new_index: ns + new_index,
+                    },
+                    DiffOp::Insert {
+                        old_index,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Insert {
+                        old_index: os + old_index,
+                        new_index: ns + new_index,
+                        new_len,
+                    },
+                    DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Replace {
+                        old_index: os + old_index,
+                        old_len,
+                        new_index: ns + new_index,
+                        new_len,
+                    },
+                };
+                push_coalesced_op(&mut ops, shifted);
+            }
+            continue;
+        }
+
+        touched.clear();
+        for &id in &old[os..oe] {
+            let idx = id as usize;
+            if old_counts[idx] == 0 {
+                touched.push(idx);
+            }
+            old_counts[idx] += 1;
+        }
+        for &id in &new[ns..ne] {
+            let idx = id as usize;
+            if old_counts[idx] > 0 {
+                new_counts[idx] += 1;
+            }
+        }
+
+        let mut best_id: Option<u32> = None;
+        let mut best_score = usize::MAX;
+        for &idx in &touched {
+            let oc = old_counts[idx] as usize;
+            let nc = new_counts[idx] as usize;
+            if nc > 0 && oc <= HISTOGRAM_MAX_OCCURRENCES && nc <= HISTOGRAM_MAX_OCCURRENCES {
+                let score = oc.max(nc);
+                if score < best_score {
+                    best_score = score;
+                    best_id = Some(idx as u32);
+                    if score == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        for &idx in &touched {
+            old_counts[idx] = 0;
+            new_counts[idx] = 0;
+        }
+
+        let Some(anchor_id) = best_id else {
+            // No low-frequency shared anchor; fall back to exact Myers on this sub-span.
+            for op in capture_diff_slices(Algorithm::Myers, &old[os..oe], &new[ns..ne]) {
+                let shifted = match op {
+                    DiffOp::Equal {
+                        old_index,
+                        new_index,
+                        len,
+                    } => DiffOp::Equal {
+                        old_index: os + old_index,
+                        new_index: ns + new_index,
+                        len,
+                    },
+                    DiffOp::Delete {
+                        old_index,
+                        old_len,
+                        new_index,
+                    } => DiffOp::Delete {
+                        old_index: os + old_index,
+                        old_len,
+                        new_index: ns + new_index,
+                    },
+                    DiffOp::Insert {
+                        old_index,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Insert {
+                        old_index: os + old_index,
+                        new_index: ns + new_index,
+                        new_len,
+                    },
+                    DiffOp::Replace {
+                        old_index,
+                        old_len,
+                        new_index,
+                        new_len,
+                    } => DiffOp::Replace {
+                        old_index: os + old_index,
+                        old_len,
+                        new_index: ns + new_index,
+                        new_len,
+                    },
+                };
+                push_coalesced_op(&mut ops, shifted);
+            }
+            continue;
+        };
+
+        // Find the longest contiguous matching run passing through any pair of `anchor_id`.
+        let old_occ: Vec<usize> = (os..oe).filter(|&i| old[i] == anchor_id).collect();
+        let new_occ: Vec<usize> = (ns..ne).filter(|&j| new[j] == anchor_id).collect();
+        let mut best_run = (old_occ[0], new_occ[0], 1usize);
+        for &oi in &old_occ {
+            for &nj in &new_occ {
+                let mut a = oi;
+                let mut b = nj;
+                while a > os && b > ns && old[a - 1] == new[b - 1] {
+                    a -= 1;
+                    b -= 1;
+                }
+                let mut a_end = oi + 1;
+                let mut b_end = nj + 1;
+                while a_end < oe && b_end < ne && old[a_end] == new[b_end] {
+                    a_end += 1;
+                    b_end += 1;
+                }
+                let run_len = a_end - a;
+                if run_len > best_run.2 {
+                    best_run = (a, b, run_len);
+                }
+            }
+        }
+
+        let (ao, an, alen) = best_run;
+        // LIFO stack: push right sub-problem, then anchor equal, then left sub-problem.
+        if ao + alen < oe || an + alen < ne {
+            stack.push((ao + alen, oe, an + alen, ne));
+        }
+        stack.push((ao, ao + alen, an, an + alen));
+        if os < ao || ns < an {
+            stack.push((os, ao, ns, an));
+        }
+    }
+
+    ops
+}
+
 fn annotate_inline_spans(lines: &mut [DiffLine]) {
+    let mut old_tokens: Vec<InlineToken<'_>> = Vec::new();
+    let mut new_tokens: Vec<InlineToken<'_>> = Vec::new();
+    let mut old_slices: Vec<&str> = Vec::new();
+    let mut new_slices: Vec<&str> = Vec::new();
+    let mut scratch = DiffScratch::default();
+
     let mut i = 0usize;
     while i < lines.len() {
         if lines[i].kind != DiffLineKind::Delete {
@@ -1455,8 +2152,15 @@ fn annotate_inline_spans(lines: &mut [DiffLine]) {
         for k in 0..pair_count {
             let del_idx = del_start + k;
             let ins_idx = ins_start + k;
-            let (old_spans, new_spans) =
-                compute_inline_spans(&lines[del_idx].text, &lines[ins_idx].text);
+            let (old_spans, new_spans) = compute_inline_spans_with_scratch(
+                &lines[del_idx].text,
+                &lines[ins_idx].text,
+                &mut old_tokens,
+                &mut new_tokens,
+                &mut old_slices,
+                &mut new_slices,
+                &mut scratch,
+            );
             lines[del_idx].inline_spans = old_spans;
             lines[ins_idx].inline_spans = new_spans;
         }
@@ -1466,17 +2170,29 @@ fn annotate_inline_spans(lines: &mut [DiffLine]) {
 /// Compute UTF-8 byte-range inline spans for a pair of deleted and inserted lines using hybrid
 /// tokenization (ASCII/non-CJK words grouped, CJK characters per-char, whitespace/punctuation
 /// preserved losslessly).
-fn compute_inline_spans(old_line: &str, new_line: &str) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
+fn compute_inline_spans_with_scratch<'a>(
+    old_line: &'a str,
+    new_line: &'a str,
+    old_tokens: &mut Vec<InlineToken<'a>>,
+    new_tokens: &mut Vec<InlineToken<'a>>,
+    old_slices: &mut Vec<&'a str>,
+    new_slices: &mut Vec<&'a str>,
+    scratch: &mut DiffScratch<'a>,
+) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
     let (old_body, old_nl) = split_line_ending(old_line);
     let (new_body, new_nl) = split_line_ending(new_line);
 
-    let old_tokens = tokenize_inline(old_body);
-    let new_tokens = tokenize_inline(new_body);
+    old_tokens.clear();
+    new_tokens.clear();
+    tokenize_inline_into(old_body, old_tokens);
+    tokenize_inline_into(new_body, new_tokens);
 
-    let old_slices: Vec<&str> = old_tokens.iter().map(|t| t.text).collect();
-    let new_slices: Vec<&str> = new_tokens.iter().map(|t| t.text).collect();
+    old_slices.clear();
+    old_slices.extend(old_tokens.iter().map(|t| t.text));
+    new_slices.clear();
+    new_slices.extend(new_tokens.iter().map(|t| t.text));
 
-    let ops = capture_diff_slices(Algorithm::Myers, &old_slices, &new_slices);
+    let ops = diff_str_slices(old_slices, new_slices, scratch, false);
 
     let mut old_spans: Vec<InlineSpan> = Vec::new();
     let mut new_spans: Vec<InlineSpan> = Vec::new();
@@ -1596,49 +2312,85 @@ struct InlineToken<'a> {
 /// - Consecutive horizontal spaces/tabs form one whitespace token.
 /// - Each CJK ideograph / Kana / Hangul character is its own token for fine-grained CJK diffs.
 /// - Punctuation, symbols, and emoji are individual tokens.
-fn tokenize_inline(s: &str) -> Vec<InlineToken<'_>> {
-    let mut tokens = Vec::new();
-    let mut chars = s.char_indices().peekable();
+fn tokenize_inline_into<'a>(s: &'a str, tokens: &mut Vec<InlineToken<'a>>) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
 
-    while let Some((start, ch)) = chars.next() {
-        if is_word_char(ch) {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(idx, next_ch)) = chars.peek() {
-                if is_word_char(next_ch) {
-                    end = idx + next_ch.len_utf8();
-                    chars.next();
-                } else {
-                    break;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < len {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_alphanumeric() || nb == b'_' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let ch = s[i..].chars().next().unwrap();
+                        if is_word_char(ch) {
+                            i += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
                 }
-            }
-            tokens.push(InlineToken {
-                text: &s[start..end],
-                range: start..end,
-            });
-        } else if ch == ' ' || ch == '\t' {
-            let mut end = start + ch.len_utf8();
-            while let Some(&(idx, next_ch)) = chars.peek() {
-                if next_ch == ' ' || next_ch == '\t' {
-                    end = idx + next_ch.len_utf8();
-                    chars.next();
-                } else {
-                    break;
+                tokens.push(InlineToken {
+                    text: &s[start..i],
+                    range: start..i,
+                });
+            } else if b == b' ' || b == b'\t' {
+                let start = i;
+                i += 1;
+                while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                    i += 1;
                 }
+                tokens.push(InlineToken {
+                    text: &s[start..i],
+                    range: start..i,
+                });
+            } else {
+                let start = i;
+                i += 1;
+                tokens.push(InlineToken {
+                    text: &s[start..i],
+                    range: start..i,
+                });
             }
-            tokens.push(InlineToken {
-                text: &s[start..end],
-                range: start..end,
-            });
         } else {
-            let end = start + ch.len_utf8();
+            let start = i;
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            if is_word_char(ch) {
+                while i < len {
+                    let nb = bytes[i];
+                    if nb < 0x80 {
+                        if nb.is_ascii_alphanumeric() || nb == b'_' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        let next_ch = s[i..].chars().next().unwrap();
+                        if is_word_char(next_ch) {
+                            i += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
             tokens.push(InlineToken {
-                text: &s[start..end],
-                range: start..end,
+                text: &s[start..i],
+                range: start..i,
             });
         }
     }
-
-    tokens
 }
 
 fn is_word_char(c: char) -> bool {
@@ -2117,11 +2869,11 @@ fn compute_line_byte_offsets(base_offset: u64, slices: &[&str]) -> Vec<u64> {
 
 // A node can also occur verbatim as user input. Keep tree and text
 // signatures distinct even if the stored bytes have the same address.
-fn entry_signature(alg: HashAlg, entry: &ManifestEntry) -> (Option<u32>, ChunkHash, u64) {
+fn entry_signature(alg: HashAlg, entry: &ManifestEntry) -> (Option<u32>, Cow<'_, str>, u64) {
     let (depth, hash) = match entry {
-        ManifestEntry::Inline { text } => (None, hash_str(alg, text)),
-        ManifestEntry::Chunk { hash, .. } => (None, hash.clone()),
-        ManifestEntry::Tree { hash, depth, .. } => (*depth, hash.clone()),
+        ManifestEntry::Inline { text } => (None, Cow::Owned(hash_str(alg, text).into_inner())),
+        ManifestEntry::Chunk { hash, .. } => (None, Cow::Borrowed(hash.as_str())),
+        ManifestEntry::Tree { hash, depth, .. } => (*depth, Cow::Borrowed(hash.as_str())),
     };
     (depth, hash, entry.byte_len())
 }
@@ -2150,8 +2902,14 @@ fn assemble_slice(
     range: Range<usize>,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
 ) -> Result<String, CoreError> {
-    let mut buf = String::new();
-    for entry in &manifest.entries[range] {
+    let slice = &manifest.entries[range];
+    let expected_cap: usize = slice
+        .iter()
+        .map(|e| e.byte_len().min(16 * 1024 * 1024) as usize)
+        .fold(0usize, |acc, n| acc.saturating_add(n))
+        .min(16 * 1024 * 1024);
+    let mut buf = String::with_capacity(expected_cap);
+    for entry in slice {
         match entry {
             ManifestEntry::Inline { text } => buf.push_str(text),
             ManifestEntry::Chunk { hash, size } => {

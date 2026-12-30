@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::hash::{hash_bytes, ChunkHash, HashAlg};
+use crate::hash::{digest_matches_chunk_hash, digest_to_chunk_hash, hash_bytes, hash_bytes_raw, ChunkHash, HashAlg};
 use crate::manifest::{Manifest, ManifestEntry};
 
 /// Report produced by [`verify_manifest_integrity`].
@@ -47,11 +47,11 @@ pub fn verify_chunk<'a>(
             actual: actual_size,
         });
     }
-    let actual_hash = hash_bytes(alg, bytes);
-    if &actual_hash != expected_hash {
+    let actual_digest = hash_bytes_raw(alg, bytes);
+    if !digest_matches_chunk_hash(&actual_digest, expected_hash) {
         return Err(CoreError::HashMismatch {
             expected: expected_hash.clone(),
-            actual: actual_hash,
+            actual: digest_to_chunk_hash(&actual_digest),
         });
     }
     std::str::from_utf8(bytes).map_err(|_| CoreError::InvalidUtf8 {

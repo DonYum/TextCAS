@@ -1041,3 +1041,157 @@ fn huge_context_radius_does_not_overflow_or_panic() {
         assert_eq!(res_d.hunks[0].old_line_count, 2);
     }
 }
+
+#[test]
+fn large_contiguous_and_common_heavy_source_diff_preserves_semantics_and_determinism() {
+    let cfg = ChunkConfig {
+        inline_threshold: 0,
+        strategy: ChunkStrategy::BlankLineParagraph,
+        max_chunk_bytes: None,
+        hash_alg: HashAlg::Sha256,
+    };
+    let opts = DiffOptions {
+        context_lines: Some(3),
+        inline_diff: true,
+    };
+
+    // Build a document with an unchanged prefix chunk, a large changed middle chunk
+    // (~1,600 lines including repeated braces/blank lines that exercise histogram anchoring
+    // plus accented Latin / CJK / emoji inline diffs), and an unchanged suffix chunk.
+    let prefix = format!("// unchanged prefix\n{}\n\n", "fn keep_before() {}\n".repeat(40));
+    let suffix = format!("// unchanged suffix\n{}\n", "fn keep_after() {}\n".repeat(40));
+
+    let mut old_mid = String::new();
+    let mut new_mid = String::new();
+    for i in 0..700usize {
+        old_mid.push_str(&format!("fn old_fn_{i:04}(café: &str) -> usize {{\n"));
+        old_mid.push_str("    let x = 1;\n");
+        old_mid.push_str("}\n");
+
+        new_mid.push_str(&format!("fn new_fn_{i:04}(café_v2: &str) -> usize {{\n"));
+        if i % 3 == 0 {
+            new_mid.push_str("    let x = 1;\n");
+        } else {
+            new_mid.push_str(&format!("    let y = {i}; // 变更🍎\n"));
+        }
+        new_mid.push_str("}\n");
+    }
+    old_mid.push('\n');
+    new_mid.push('\n');
+
+    let old_text = format!("{prefix}{old_mid}{suffix}");
+    let new_text = format!("{prefix}{new_mid}{suffix}");
+
+    let (m1, c1) = make_manifest(1, &old_text, &cfg);
+    let (m2, c2) = make_manifest(2, &new_text, &cfg);
+    let plan = plan_diff(&m1, &m2).unwrap();
+
+    // Verify zero chunk I/O for unchanged prefix and suffix chunks.
+    assert_eq!(plan.stats.skipped_chunks, 2);
+    assert_eq!(plan.required_hashes.len(), 2);
+
+    let mut needed = HashMap::new();
+    for h in &plan.required_hashes {
+        if let Some(b) = c1.get(h).or_else(|| c2.get(h)) {
+            needed.insert(h.clone(), b.clone());
+        }
+    }
+
+    let r1 = execute_diff_with_options(&m1, &m2, &plan, &needed, &opts).unwrap();
+    let r2 = execute_diff_with_options(&m1, &m2, &plan, &needed, &opts).unwrap();
+    assert_eq!(r1, r2, "diff output must be deterministic");
+    assert_eq!(r1.stats.loaded_chunks, 2);
+    assert_eq!(r1.stats.skipped_chunks, 2);
+    assert!(!r1.hunks.is_empty());
+
+    // Reconstruct every hunk's old/new slices and verify lossless byte ranges + inline spans.
+    for hunk in &r1.hunks {
+        let old_slice = &old_text[hunk.old_byte_range.start as usize..hunk.old_byte_range.end as usize];
+        let new_slice = &new_text[hunk.new_byte_range.start as usize..hunk.new_byte_range.end as usize];
+        let mut recon_old = String::new();
+        let mut recon_new = String::new();
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Equal => {
+                    recon_old.push_str(&line.text);
+                    recon_new.push_str(&line.text);
+                }
+                DiffLineKind::Delete => recon_old.push_str(&line.text),
+                DiffLineKind::Insert => recon_new.push_str(&line.text),
+            }
+            if !line.inline_spans.is_empty() {
+                let mut pos = 0usize;
+                for sp in &line.inline_spans {
+                    assert_eq!(sp.byte_range.start, pos);
+                    assert!(sp.byte_range.end > sp.byte_range.start);
+                    assert!(line.text.is_char_boundary(sp.byte_range.end));
+                    pos = sp.byte_range.end;
+                }
+                assert_eq!(pos, line.text.len());
+            }
+        }
+        assert_eq!(recon_old, old_slice);
+        assert_eq!(recon_new, new_slice);
+    }
+
+    // Verify accented Latin word token stays intact (not split at ASCII/non-ASCII boundary).
+    let (am1, _) = make_manifest(1, "let café = 1;\n", &ChunkConfig::default());
+    let (am2, _) = make_manifest(2, "let café_v2 = 1;\n", &ChunkConfig::default());
+    let aplan = plan_diff(&am1, &am2).unwrap();
+    let ares = execute_diff_with_options(&am1, &am2, &aplan, &HashMap::new(), &opts).unwrap();
+    let del_line = ares.hunks[0]
+        .lines
+        .iter()
+        .find(|l| l.kind == DiffLineKind::Delete)
+        .unwrap();
+    let del_span = del_line
+        .inline_spans
+        .iter()
+        .find(|s| s.kind == InlineSpanKind::Delete)
+        .unwrap();
+    assert_eq!(&del_line.text[del_span.byte_range.clone()], "café");
+}
+
+#[test]
+fn blank_line_chunking_handles_single_chunk_and_mixed_crlf_losslessly() {
+    let cfg = ChunkConfig {
+        inline_threshold: 0,
+        strategy: ChunkStrategy::BlankLineParagraph,
+        max_chunk_bytes: None,
+        hash_alg: HashAlg::Sha256,
+    };
+
+    // Single-chunk fast path must produce identical content_hash and chunk hash.
+    let single = "single paragraph without blank lines\nline two\n";
+    let doc = chunk_text(single, &cfg);
+    assert_eq!(doc.entries.len(), 1);
+    assert_eq!(doc.chunks.len(), 1);
+    assert_eq!(doc.content_hash, hash_str(HashAlg::Sha256, single));
+    assert_eq!(doc.chunks[0].hash, doc.content_hash);
+
+    // Mixed LF, CRLF, consecutive blank lines, and trailing blank lines.
+    let mixed = "para1\n\npara2\n\r\npara3\r\n\r\n\r\npara4\n\n\n\n中文字段🍎\n\r\n";
+    let doc_mixed = chunk_text(mixed, &cfg);
+    assert_eq!(doc_mixed.entries.len(), 5);
+    assert_eq!(doc_mixed.content_hash, hash_str(HashAlg::Sha256, mixed));
+    let mut chunks = HashMap::new();
+    for c in &doc_mixed.chunks {
+        chunks.insert(c.hash.clone(), c.bytes.clone());
+    }
+    let m = Manifest {
+        schema: SCHEMA_VERSION,
+        hash_alg: HashAlg::Sha256,
+        scope_id: "s".into(),
+        doc_id: "d".into(),
+        version: 1,
+        parent_version: None,
+        restored_from: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        author: None,
+        message: None,
+        total_bytes: doc_mixed.total_bytes,
+        content_hash: doc_mixed.content_hash,
+        entries: doc_mixed.entries,
+    };
+    assert_eq!(reconstruct_text(&m, &chunks).unwrap(), mixed);
+}

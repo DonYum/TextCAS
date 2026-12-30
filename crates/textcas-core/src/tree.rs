@@ -1,7 +1,8 @@
 //! Canonical, bounded sub-manifests in the same content-addressed space as leaves.
-use crate::{hash_bytes, verify_chunk, ChunkHash, CoreError, HashAlg, ManifestEntry as Entry};
+use crate::hash::{digest_to_chunk_hash, hash_bytes_raw};
+use crate::{verify_chunk, ChunkHash, CoreError, HashAlg, ManifestEntry as Entry};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 pub const MAX_TREE_DEPTH: u32 = 12;
 pub const FANOUT: usize = 64;
@@ -10,6 +11,12 @@ pub const FANOUT: usize = 64;
 struct Node {
     depth: u32,
     entries: Vec<Entry>,
+}
+
+#[derive(Serialize)]
+struct NodeRef<'a> {
+    depth: u32,
+    entries: &'a [Entry],
 }
 
 pub(crate) fn checked_size(entries: &[Entry]) -> Result<u64, CoreError> {
@@ -75,7 +82,7 @@ pub(crate) fn build(
     mut text: &str,
     limit: usize,
     alg: HashAlg,
-    store: &mut BTreeMap<ChunkHash, Vec<u8>>,
+    store: &mut HashMap<[u8; 32], (ChunkHash, Vec<u8>)>,
 ) -> Entry {
     use fastcdc::v2020::{FastCDC, MAXIMUM_MAX, MAXIMUM_MIN};
     let max = limit.min(MAXIMUM_MAX as usize) as u32;
@@ -94,27 +101,44 @@ pub(crate) fn build(
             end -= 1;
         }
         let bytes = &text.as_bytes()[..end];
-        let hash = hash_bytes(alg, bytes);
-        store.entry(hash.clone()).or_insert_with(|| bytes.to_vec());
+        let digest = hash_bytes_raw(alg, bytes);
+        let hash = if let Some((existing_hash, _)) = store.get(&digest) {
+            existing_hash.clone()
+        } else {
+            let hash = digest_to_chunk_hash(&digest);
+            store.insert(digest, (hash.clone(), bytes.to_vec()));
+            hash
+        };
         entries.push(Entry::Chunk {
             hash,
             size: end as u64,
         });
         text = &text[end..];
     }
+    let mut node_buf = Vec::with_capacity(512);
     // A 64-way tree covers every addressable Rust string within 12 levels.
     for depth in 1..=MAX_TREE_DEPTH {
         entries = entries
             .chunks(FANOUT)
             .map(|group| {
                 let size = group.iter().map(Entry::byte_len).sum();
-                let bytes = serde_json::to_vec(&Node {
-                    depth,
-                    entries: group.to_vec(),
-                })
+                node_buf.clear();
+                serde_json::to_writer(
+                    &mut node_buf,
+                    &NodeRef {
+                        depth,
+                        entries: group,
+                    },
+                )
                 .expect("scalar JSON fields");
-                let hash = hash_bytes(alg, &bytes);
-                store.entry(hash.clone()).or_insert(bytes);
+                let digest = hash_bytes_raw(alg, &node_buf);
+                let hash = if let Some((existing_hash, _)) = store.get(&digest) {
+                    existing_hash.clone()
+                } else {
+                    let hash = digest_to_chunk_hash(&digest);
+                    store.insert(digest, (hash.clone(), node_buf.clone()));
+                    hash
+                };
                 Entry::Tree {
                     hash,
                     size,
