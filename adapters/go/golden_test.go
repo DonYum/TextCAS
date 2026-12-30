@@ -533,3 +533,179 @@ func TestTreeDiffProgressiveAndSharedSubtrees(t *testing.T) {
 		t.Fatalf("unexpected unified draft tree diff:\n%s", unified)
 	}
 }
+
+func TestTreeVsLeafSameHashDiffDirections(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "spec", "vectors", "v1-trees.json"))
+	if err != nil {
+		t.Fatalf("read v1-trees.json: %v", err)
+	}
+	var fixture treeVectorFile
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatalf("unmarshal v1-trees.json: %v", err)
+	}
+
+	blobs := make(map[string][]byte, len(fixture.Blobs))
+	for k, v := range fixture.Blobs {
+		blobs[k] = []byte(v)
+	}
+
+	// v1: valid nested_shared tree (reconstructs to 20 bytes)
+	v1 := fixture.Cases[0].Manifest
+	rootHash := v1.Entries[0].Hash
+	rootJSON := fixture.Blobs[rootHash]
+	if len(rootJSON) != 243 {
+		t.Fatalf("expected root tree JSON length 243, got %d", len(rootJSON))
+	}
+
+	// v2: plain leaf chunk reusing the exact same rootHash, reconstructing to the 243-byte JSON text
+	parent1 := uint64(1)
+	v2 := Manifest{
+		Schema:        SchemaVersion,
+		HashAlg:       HashAlgSHA256,
+		ScopeID:       v1.ScopeID,
+		DocID:         v1.DocID,
+		Version:       2,
+		ParentVersion: &parent1,
+		CreatedAt:     "2026-12-30T00:01:00Z",
+		TotalBytes:    uint64(len(rootJSON)),
+		ContentHash:   SHA256Hex([]byte(rootJSON)),
+		Entries: []ManifestEntry{
+			{Type: EntryTypeChunk, Hash: rootHash, Size: uint64(len(rootJSON))},
+		},
+	}
+
+	// Both manifests must independently pass integrity verification.
+	t1, err := ReconstructText(&v1, blobs)
+	if err != nil || t1 != fixture.Text || len(t1) != 20 {
+		t.Fatalf("v1 reconstruct failed: len=%d err=%v", len(t1), err)
+	}
+	t2, err := ReconstructText(&v2, blobs)
+	if err != nil || t2 != rootJSON || len(t2) != 243 {
+		t.Fatalf("v2 reconstruct failed: len=%d err=%v", len(t2), err)
+	}
+
+	resolveAll := func(t *testing.T, plan *DiffPlan) map[string][]byte {
+		t.Helper()
+		fetched := make(map[string][]byte)
+		for {
+			need, err := plan.MissingHashes(HashAlgSHA256, fetched)
+			if err != nil {
+				t.Fatalf("MissingHashes: %v", err)
+			}
+			if len(need) == 0 {
+				return fetched
+			}
+			for _, h := range need {
+				b, ok := blobs[h]
+				if !ok {
+					t.Fatalf("missing fixture blob %s", h)
+				}
+				fetched[h] = b
+			}
+		}
+	}
+
+	// 1. Forward: tree (v1) -> leaf chunk (v2) with identical hash
+	t.Run("forward_tree_to_leaf", func(t *testing.T) {
+		plan, err := PlanDiff(&v1, &v2)
+		if err != nil {
+			t.Fatalf("PlanDiff(v1, v2): %v", err)
+		}
+		if plan.Stats.IsIdentical {
+			t.Fatalf("PlanDiff(v1, v2) falsely reported IsIdentical=true")
+		}
+		fetched := resolveAll(t, plan)
+		res, err := ExecuteDiff(&v1, &v2, plan, fetched)
+		if err != nil {
+			t.Fatalf("ExecuteDiff(v1, v2): %v", err)
+		}
+		if res.Stats.IsIdentical || len(res.Hunks) != 1 {
+			t.Fatalf("expected 1 hunk for v1->v2, got stats=%+v hunks=%d", res.Stats, len(res.Hunks))
+		}
+	})
+
+	// 2. Reverse: leaf chunk (v2) -> tree (v1) with identical hash
+	t.Run("reverse_leaf_to_tree", func(t *testing.T) {
+		plan, err := PlanDiff(&v2, &v1)
+		if err != nil {
+			t.Fatalf("PlanDiff(v2, v1): %v", err)
+		}
+		if plan.Stats.IsIdentical {
+			t.Fatalf("PlanDiff(v2, v1) falsely reported IsIdentical=true")
+		}
+		fetched := resolveAll(t, plan)
+		res, err := ExecuteDiff(&v2, &v1, plan, fetched)
+		if err != nil {
+			t.Fatalf("ExecuteDiff(v2, v1): %v", err)
+		}
+		if res.Stats.IsIdentical || len(res.Hunks) != 1 {
+			t.Fatalf("expected 1 hunk for v2->v1, got stats=%+v hunks=%d", res.Stats, len(res.Hunks))
+		}
+	})
+
+	// 3. Draft: tree (v1) vs raw node JSON text (both default inline threshold and chunk threshold=0)
+	for _, tc := range []struct {
+		name string
+		cfg  ChunkConfig
+	}{
+		{"draft_inline_default", DefaultChunkConfig()},
+		{"draft_chunk_threshold_0", ChunkConfig{InlineThreshold: 0, Strategy: StrategyMarkdown, HashAlg: HashAlgSHA256}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanDiffAgainstText(&v1, rootJSON, tc.cfg)
+			if err != nil {
+				t.Fatalf("PlanDiffAgainstText: %v", err)
+			}
+			if plan.Stats.IsIdentical {
+				t.Fatalf("PlanDiffAgainstText falsely reported IsIdentical=true")
+			}
+			fetched := resolveAll(t, plan)
+			res, err := ExecuteDiffAgainstText(&v1, rootJSON, plan, fetched, DiffOptions{})
+			if err != nil {
+				t.Fatalf("ExecuteDiffAgainstText: %v", err)
+			}
+			if res.Stats.IsIdentical || len(res.Hunks) != 1 {
+				t.Fatalf("expected 1 hunk for draft diff, got stats=%+v hunks=%d", res.Stats, len(res.Hunks))
+			}
+		})
+	}
+
+	// 4. Unchanged tree + trailing leaf with same hash: unchanged tree is NOT expanded!
+	t.Run("unchanged_tree_plus_leaf_same_hash_skips_tree_expansion", func(t *testing.T) {
+		combinedText := fixture.Text + rootJSON
+		combined := Manifest{
+			Schema:        SchemaVersion,
+			HashAlg:       HashAlgSHA256,
+			ScopeID:       v1.ScopeID,
+			DocID:         v1.DocID,
+			Version:       2,
+			ParentVersion: &parent1,
+			CreatedAt:     "2026-12-30T00:02:00Z",
+			TotalBytes:    uint64(len(combinedText)),
+			ContentHash:   SHA256Hex([]byte(combinedText)),
+			Entries: []ManifestEntry{
+				v1.Entries[0],
+				{Type: EntryTypeChunk, Hash: rootHash, Size: uint64(len(rootJSON))},
+			},
+		}
+		plan, err := PlanDiff(&combined, &v1)
+		if err != nil {
+			t.Fatalf("PlanDiff: %v", err)
+		}
+		onlyRoot := map[string][]byte{rootHash: blobs[rootHash]}
+		need, err := plan.MissingHashes(HashAlgSHA256, onlyRoot)
+		if err != nil || len(need) != 0 {
+			t.Fatalf("expected 0 extra fetches beyond rootHash, got need=%v err=%v", need, err)
+		}
+		res, err := ExecuteDiff(&combined, &v1, plan, onlyRoot)
+		if err != nil {
+			t.Fatalf("ExecuteDiff: %v", err)
+		}
+		if res.Stats.SkippedChunks != 1 || res.Stats.LoadedChunks != 1 || len(res.Hunks) != 1 {
+			t.Fatalf("unexpected stats/hunks: stats=%+v hunks=%+v", res.Stats, res.Hunks)
+		}
+		if res.Hunks[0].OldEntryRange != (Range{Start: 1, End: 2}) {
+			t.Fatalf("expected OldEntryRange 1..2, got %+v", res.Hunks[0].OldEntryRange)
+		}
+	})
+}
