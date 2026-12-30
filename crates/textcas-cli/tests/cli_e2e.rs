@@ -2290,3 +2290,188 @@ fn cli_e2e_lifecycle_gc_prune_and_cross_backend_export_import() {
         assert_eq!(err["code"], 2);
     }
 }
+
+#[test]
+fn cli_cross_process_fs_gc_vs_put_reuse_and_sqlite_concurrent_import_vs_gc() {
+    use std::time::{Duration, SystemTime};
+
+    // --- Part 1: FS cross-process GC (with 1,200 old orphans & --min-age 5m) vs concurrent `put` reusing last orphan ---
+    {
+        let dir = TempDir::new().unwrap();
+        let fs_root = dir.path().join("fs-xproc");
+        let fs_str = fs_root.to_str().unwrap();
+        let scope = "xproc-fs";
+
+        let store = textcas_store::FsStore::open(&fs_root).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut last_body = String::new();
+        let old_time = SystemTime::now() - Duration::from_secs(600);
+        let scope_hash = textcas_core::hash_str(textcas_core::HashAlg::Sha256, scope);
+        let chunks_root = fs_root.join("scopes").join(scope_hash.as_str()).join("chunks");
+
+        rt.block_on(async {
+            let mut payloads = Vec::with_capacity(1200);
+            for i in 0..1200usize {
+                let block = format!("orphan-{:05}-{}", i, "跨进程FS垃圾回收复用测试内容块。".repeat(12));
+                let body = format!("{}\n", block);
+                let bytes = body.as_bytes().to_vec();
+                let hash = textcas_core::hash_bytes(textcas_core::HashAlg::Sha256, &bytes);
+                payloads.push(textcas_core::ChunkPayload { hash, bytes });
+                if i == 1199 {
+                    last_body = body;
+                }
+            }
+            use textcas_store::ChunkStore;
+            store.put_chunks(scope, &payloads).await.unwrap();
+        });
+
+        // Backdate all 1,200 orphan chunks by 10 minutes so `--min-age 5m` will sweep them.
+        for prefix in std::fs::read_dir(&chunks_root).unwrap() {
+            let prefix = prefix.unwrap();
+            if !prefix.file_type().unwrap().is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(prefix.path()).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(entry.path())
+                        .unwrap();
+                    f.set_modified(old_time).unwrap();
+                }
+            }
+        }
+
+        // Spawn Process A (`gc --execute --min-age 5m`) and Process B (`put` reusing last orphan) concurrently!
+        let gc_child = Command::new(bin())
+            .args([
+                "--backend", "fs", "--store", fs_str, "--scope", scope,
+                "--json", "gc", "--execute", "--min-age", "5m",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Give GC a tiny head start so it enters the sweep loop, then run `put` in Process B.
+        std::thread::sleep(Duration::from_millis(5));
+        let put_out = run_cli(&[
+            "--backend", "fs", "--store", fs_str, "--scope", scope,
+            "--json", "put", "reused-live.md", "--text", &last_body,
+        ]);
+        let gc_out = gc_child.wait_with_output().unwrap();
+
+        assert!(
+            gc_out.status.success(),
+            "FS gc failed: {}",
+            String::from_utf8_lossy(&gc_out.stderr)
+        );
+        assert!(
+            put_out.status.success(),
+            "FS put failed: {}",
+            String::from_utf8_lossy(&put_out.stderr)
+        );
+
+        let verify = run_cli(&[
+            "--backend", "fs", "--store", fs_str, "--scope", scope,
+            "verify", "--all",
+        ]);
+        assert!(
+            verify.status.success(),
+            "FS verify after cross-process GC+put failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+        let got = run_cli(&[
+            "--backend", "fs", "--store", fs_str, "--scope", scope,
+            "get", "reused-live.md",
+        ]);
+        assert!(got.status.success());
+        assert_eq!(String::from_utf8(got.stdout).unwrap(), last_body);
+    }
+
+    // --- Part 2: SQLite cross-process large import (400 docs) vs concurrent zero-min-age GC loop ---
+    {
+        let dir = TempDir::new().unwrap();
+        let src_db = dir.path().join("src-import.db");
+        let dst_db = dir.path().join("dst-import.db");
+        let archive = dir.path().join("bulk.ndjson");
+        let scope = "bulk-import";
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let store = textcas_store::SqliteStore::open(&src_db).unwrap();
+            let cas = textcas_store::TextCas::new(store.clone(), store);
+            for i in 0..400usize {
+                let body = format!(
+                    "# Bulk Doc {:04}\n\n{}\n",
+                    i,
+                    format!("bulk-chunk-{:04}-", i).repeat(30)
+                );
+                cas.save_version(
+                    scope,
+                    &format!("doc-{:04}.md", i),
+                    &body,
+                    textcas_store::SaveOptions::default(),
+                )
+                .await
+                .unwrap();
+            }
+            let mut file = std::fs::File::create(&archive).unwrap();
+            cas.export_ndjson(scope, textcas_store::ExportOptions::default(), &mut file)
+                .await
+                .unwrap();
+            // Initialize dst_db ahead of time so both processes open the existing WAL database.
+            let _ = textcas_store::SqliteStore::open(&dst_db).unwrap();
+        });
+
+        let dst_str = dst_db.to_str().unwrap().to_string();
+        let archive_str = archive.to_str().unwrap().to_string();
+
+        let mut import_child = Command::new(bin())
+            .args([
+                "--backend", "sqlite", "--store", &dst_str,
+                "--json", "import", "--input", &archive_str,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        // Concurrently hammer dst_db with zero-min-age GC processes while import is running!
+        let mut gc_runs = 0usize;
+        while import_child.try_wait().unwrap().is_none() && gc_runs < 15 {
+            let gc_out = run_cli(&[
+                "--backend", "sqlite", "--store", &dst_str, "--scope", scope,
+                "--json", "gc", "--execute", "--min-age", "0s",
+            ]);
+            assert!(
+                gc_out.status.success(),
+                "concurrent SQLite gc failed: {}",
+                String::from_utf8_lossy(&gc_out.stderr)
+            );
+            gc_runs += 1;
+        }
+        let import_out = import_child.wait_with_output().unwrap();
+        assert!(
+            import_out.status.success(),
+            "SQLite import failed: {}",
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+        let imp_json: Value = serde_json::from_slice(&import_out.stdout).unwrap();
+        assert_eq!(imp_json["documents_imported"], 400);
+        assert_eq!(imp_json["manifests_inserted"], 400);
+
+        let verify = run_cli(&[
+            "--backend", "sqlite", "--store", &dst_str, "--scope", scope,
+            "--json", "verify", "--all",
+        ]);
+        assert!(
+            verify.status.success(),
+            "SQLite verify --all after concurrent import+GC failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+        let reports: Value = serde_json::from_slice(&verify.stdout).unwrap();
+        assert_eq!(reports.as_array().unwrap().len(), 400);
+    }
+}

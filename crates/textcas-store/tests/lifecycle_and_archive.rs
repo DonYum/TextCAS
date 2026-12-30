@@ -1107,3 +1107,140 @@ where
         );
     }
 }
+
+/// Deterministic regression for split-backend (SQLite manifests + FS chunks) GC:
+/// injects a concurrent save reusing an old orphan chunk RIGHT BEFORE `delete_chunks` executes
+/// (after the secondary manifest re-check) at `min_age == 0`, proving the reused chunk is NEVER
+/// deleted and the new document passes full `verify_scope`.
+#[tokio::test]
+async fn split_backend_sqlite_manifests_fs_chunks_hook_before_delete_preserves_reused_chunk() {
+    use async_trait::async_trait;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use textcas_store::{ChunkStoreStats, StoredChunkMeta};
+
+    #[derive(Clone)]
+    struct HookedFsChunkStore {
+        inner: FsStore,
+        writer_cas: TextCas<SqliteStore, FsStore>,
+        scope: String,
+        reused_body: String,
+        fired: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ChunkStore for HookedFsChunkStore {
+        async fn put_chunks(
+            &self,
+            scope_id: &str,
+            chunks: &[ChunkPayload],
+        ) -> Result<usize, StoreError> {
+            self.inner.put_chunks(scope_id, chunks).await
+        }
+        async fn get_chunks(
+            &self,
+            scope_id: &str,
+            hashes: &[ChunkHash],
+        ) -> Result<HashMap<ChunkHash, Vec<u8>>, StoreError> {
+            self.inner.get_chunks(scope_id, hashes).await
+        }
+        async fn has_chunk(&self, scope_id: &str, hash: &ChunkHash) -> Result<bool, StoreError> {
+            self.inner.has_chunk(scope_id, hash).await
+        }
+        async fn chunk_stats(&self, scope_id: &str) -> Result<ChunkStoreStats, StoreError> {
+            self.inner.chunk_stats(scope_id).await
+        }
+    }
+
+    #[async_trait]
+    impl ChunkMaintenance for HookedFsChunkStore {
+        async fn list_scope_chunks(
+            &self,
+            scope_id: &str,
+        ) -> Result<Vec<StoredChunkMeta>, StoreError> {
+            self.inner.list_scope_chunks(scope_id).await
+        }
+        async fn delete_chunks(
+            &self,
+            scope_id: &str,
+            hashes: &[ChunkHash],
+            created_before_unix: Option<(i64, u32)>,
+        ) -> Result<(u64, u64), StoreError> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                // Inject a save reusing the old orphan chunk AFTER secondary manifest check
+                // and IMMEDIATELY BEFORE the chunk deletion runs!
+                self.writer_cas
+                    .save_version(
+                        &self.scope,
+                        "hook-reused.md",
+                        &self.reused_body,
+                        SaveOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                // Document is valid right before sweep runs.
+                self.writer_cas.verify_scope(&self.scope).await.unwrap();
+            }
+            self.inner
+                .delete_chunks(scope_id, hashes, created_before_unix)
+                .await
+        }
+        async fn delete_scope_chunks(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+            self.inner.delete_scope_chunks(scope_id).await
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let sqlite = SqliteStore::open(dir.path().join("split-m.db")).unwrap();
+    let fs = FsStore::open(dir.path().join("split-c")).unwrap();
+    let writer_cas = TextCas::new(sqlite.clone(), fs.clone());
+
+    let scope = "split-hook-scope";
+    let reused_body = format!("# Hook Reused\n\n{}\n", long_block("split-old-orphan"));
+    writer_cas
+        .save_version(scope, "seed.md", &reused_body, SaveOptions::default())
+        .await
+        .unwrap();
+    writer_cas.delete_document(scope, "seed.md").await.unwrap();
+
+    // Sleep briefly so the orphan chunk is clearly older than gc_mark_start.
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50)))
+        .await
+        .unwrap();
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let hooked = HookedFsChunkStore {
+        inner: fs.clone(),
+        writer_cas: writer_cas.clone(),
+        scope: scope.to_string(),
+        reused_body: reused_body.clone(),
+        fired: Arc::clone(&fired),
+    };
+    let gc_cas = TextCas::new(sqlite.clone(), hooked);
+
+    let report = gc_cas
+        .gc(
+            scope,
+            GcOptions {
+                dry_run: false,
+                min_age: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(fired.load(Ordering::SeqCst), "test hook must have fired");
+    assert_eq!(
+        report.reclaimed_chunks, 0,
+        "chunk reused right before delete_chunks must NOT be reclaimed"
+    );
+
+    writer_cas.verify_scope(scope).await.unwrap();
+    assert_eq!(
+        writer_cas
+            .get_latest(scope, "hook-reused.md")
+            .await
+            .unwrap()
+            .text,
+        reused_body
+    );
+}

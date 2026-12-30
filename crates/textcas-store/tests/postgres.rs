@@ -555,4 +555,63 @@ async fn postgres_lifecycle_gc_and_cross_backend_export_import() {
     drop(admin_db);
     driver.await.unwrap().unwrap();
     cas_tree.verify_scope(tree_scope).await.unwrap();
+
+    // Regression 3: concurrent multi-doc archive import vs zero-min-age GC on separate PG connections!
+    let import_src = "pg-import-src";
+    let import_dst = "pg-import-dst";
+    for i in 0..40usize {
+        let body = format!("# Import {i}\n\n{}\n", format!("pg-imp-{i}-").repeat(40));
+        cas_writer
+            .save_version(import_src, &format!("doc-{i:03}.md"), &body, SaveOptions::default())
+            .await
+            .unwrap();
+    }
+    let mut archive_buf = Vec::new();
+    cas_writer
+        .export_ndjson(import_src, ExportOptions::default(), &mut archive_buf)
+        .await
+        .unwrap();
+
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = barrier.clone();
+    let b2 = barrier.clone();
+    let imp_task = {
+        let c = cas_writer.clone();
+        let data = archive_buf.clone();
+        tokio::spawn(async move {
+            b1.wait().await;
+            c.import_ndjson(
+                ImportOptions {
+                    target_scope: Some(import_dst.into()),
+                },
+                Cursor::new(data),
+            )
+            .await
+            .unwrap()
+        })
+    };
+    let gc_loop_task = {
+        let c = cas_pg.clone();
+        tokio::spawn(async move {
+            b2.wait().await;
+            for _ in 0..10 {
+                let _ = c
+                    .gc(
+                        import_dst,
+                        GcOptions {
+                            dry_run: false,
+                            min_age: Duration::ZERO,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        })
+    };
+    let imp_res = imp_task.await.unwrap();
+    gc_loop_task.await.unwrap();
+    assert_eq!(imp_res.documents_imported, 40);
+    assert_eq!(imp_res.manifests_inserted, 40);
+    let verified = cas_pg.verify_scope(import_dst).await.unwrap();
+    assert_eq!(verified.len(), 40);
 }

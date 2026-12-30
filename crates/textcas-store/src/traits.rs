@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -392,11 +392,24 @@ pub struct GcReport {
     pub dry_run: bool,
 }
 
-/// Implemented by backends that own both manifests and chunks so Mark-and-Sweep GC can execute
-/// mark + tree verification + sweep atomically against concurrent writers in the same scope.
+/// Implemented by backends that own both manifests and chunks so Mark-and-Sweep GC and archive
+/// import can execute atomically against concurrent writers and GC in the same scope.
 #[async_trait]
 pub trait AtomicGc: Send + Sync {
     async fn atomic_gc(&self, scope_id: &str, opts: GcOptions) -> Result<GcReport, StoreError>;
+
+    /// Atomically validate conflict/chain invariants and commit all chunks and manifests of an
+    /// archive import under a single transaction/lock so concurrent GC cannot reclaim in-flight
+    /// chunks before manifests are published.
+    ///
+    /// Returns `(chunks_written, manifests_inserted, manifests_skipped)`.
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64), StoreError>;
 }
 
 /// Optional lifecycle and migration extensions for [`ManifestStore`] implementations.
@@ -544,4 +557,32 @@ where
     }
 
     Ok(reachable)
+}
+
+/// Verify that combining `existing_versions` and `incoming_versions` for `(scope_id, doc_id)`
+/// produces a contiguous range `[min_ver..=max_ver]` with zero interior version gaps.
+pub(crate) fn check_combined_version_continuity(
+    scope_id: &str,
+    doc_id: &str,
+    existing_versions: &[u64],
+    incoming_versions: &[u64],
+) -> Result<(), StoreError> {
+    if existing_versions.is_empty() || incoming_versions.is_empty() {
+        return Ok(());
+    }
+    let mut combined: BTreeSet<u64> = existing_versions.iter().copied().collect();
+    combined.extend(incoming_versions.iter().copied());
+    let Some(&min_ver) = combined.iter().next() else {
+        return Ok(());
+    };
+    for (idx, &v) in combined.iter().enumerate() {
+        let expected = min_ver + idx as u64;
+        if v != expected {
+            return Err(StoreError::Integrity(format!(
+                "importing {}/{} would create a version gap: missing v{} (found v{})",
+                scope_id, doc_id, expected, v
+            )));
+        }
+    }
+    Ok(())
 }

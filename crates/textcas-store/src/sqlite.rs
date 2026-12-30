@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,10 +19,10 @@ use crate::time::{
     utc_now_unix_nanos,
 };
 use crate::traits::{
-    collect_reachable_chunks_sync, normalize_chunks_for_write, AppendResult, AtomicGc,
-    AtomicWriter, ChunkMaintenance, ChunkStore, ChunkStoreStats, DocumentSummary, GcOptions,
-    GcReport, ImportManifestOutcome, ManifestDraft, ManifestMaintenance, ManifestStore,
-    StoredChunkMeta,
+    check_combined_version_continuity, collect_reachable_chunks_sync, normalize_chunks_for_write,
+    AppendResult, AtomicGc, AtomicWriter, ChunkMaintenance, ChunkStore, ChunkStoreStats,
+    DocumentSummary, GcOptions, GcReport, ImportManifestOutcome, ManifestDraft,
+    ManifestMaintenance, ManifestStore, StoredChunkMeta,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -1310,6 +1310,143 @@ impl AtomicGc for SqliteStore {
                     reclaimed_bytes,
                     dry_run: false,
                 })
+            })
+        })
+        .await
+        .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+
+    async fn atomic_import(
+        &self,
+        target_scope: &str,
+        chunks: &[ChunkPayload],
+        manifests: &[Manifest],
+        compress: bool,
+    ) -> Result<(u64, u64, u64), StoreError> {
+        validate_identifier("scope_id", target_scope)?;
+        let conn = Arc::clone(&self.conn);
+        let scope = target_scope.to_string();
+        let payloads = chunks.to_vec();
+        let manifests = manifests.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let normalized = normalize_chunks_for_write(&payloads)?;
+            for m in &manifests {
+                m.validate_structure()?;
+                m.validate_identity(&scope, &m.doc_id, Some(m.version))?;
+            }
+
+            let mut guard = conn
+                .lock()
+                .map_err(|e| StoreError::Internal(format!("poisoned lock: {}", e)))?;
+            retry_tx(|| {
+                // Single BEGIN IMMEDIATE transaction serializes the entire archive import
+                // (all chunks + all manifests) against concurrent GC and writers across all
+                // connections and OS processes.
+                let tx = guard
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(map_sqlite_tx_err)?;
+
+                let mut incoming_by_doc: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+                for m in &manifests {
+                    incoming_by_doc
+                        .entry(m.doc_id.as_str())
+                        .or_default()
+                        .push(m.version);
+                }
+                {
+                    let mut ver_stmt = tx
+                        .prepare_cached(
+                            "SELECT version FROM manifests \
+                             WHERE scope_id = ?1 AND doc_id = ?2 ORDER BY version ASC",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    for (doc_id, inc) in &incoming_by_doc {
+                        let rows = ver_stmt
+                            .query_map(params![&scope, *doc_id], |row| row.get::<_, i64>(0))
+                            .map_err(map_sqlite_tx_err)?;
+                        let mut existing_vers = Vec::new();
+                        for r in rows {
+                            let v = r.map_err(map_sqlite_tx_err)?;
+                            if v >= 1 {
+                                existing_vers.push(v as u64);
+                            }
+                        }
+                        check_combined_version_continuity(&scope, doc_id, &existing_vers, inc)?;
+                    }
+                }
+
+                // Conflict check for all incoming manifests before writing chunks.
+                let mut existing_flags = Vec::with_capacity(manifests.len());
+                {
+                    let mut check_stmt = tx
+                        .prepare_cached(
+                            "SELECT manifest_json FROM manifests \
+                             WHERE scope_id = ?1 AND doc_id = ?2 AND version = ?3",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    for m in &manifests {
+                        let raw: Option<String> = check_stmt
+                            .query_row(params![&m.scope_id, &m.doc_id, m.version as i64], |r| {
+                                r.get(0)
+                            })
+                            .optional()
+                            .map_err(map_sqlite_tx_err)?;
+                        if let Some(raw) = raw {
+                            let existing =
+                                decode_stored_manifest(&raw, &m.scope_id, &m.doc_id, m.version)?;
+                            if existing != *m {
+                                return Err(TxAttemptError::Fatal(StoreError::Integrity(format!(
+                                    "import conflict: {}/{} v{} already exists with different content or metadata",
+                                    m.scope_id, m.doc_id, m.version
+                                ))));
+                            }
+                            existing_flags.push(true);
+                        } else {
+                            existing_flags.push(false);
+                        }
+                    }
+                }
+
+                let chunks_written = write_chunks_in_tx(&tx, &scope, &normalized, compress)? as u64;
+
+                let mut inserted = 0u64;
+                let mut skipped = 0u64;
+                {
+                    let mut insert_stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO manifests \
+                             (scope_id, doc_id, version, parent_version, restored_from, created_at, \
+                              author, message, total_bytes, content_hash, manifest_json) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        )
+                        .map_err(map_sqlite_tx_err)?;
+                    for (m, already_exists) in manifests.iter().zip(existing_flags.into_iter()) {
+                        if already_exists {
+                            skipped += 1;
+                            continue;
+                        }
+                        let json = serde_json::to_string(m)?;
+                        insert_stmt
+                            .execute(params![
+                                &m.scope_id,
+                                &m.doc_id,
+                                m.version as i64,
+                                m.parent_version.map(|v| v as i64),
+                                m.restored_from.map(|v| v as i64),
+                                &m.created_at,
+                                &m.author,
+                                &m.message,
+                                m.total_bytes as i64,
+                                m.content_hash.as_str(),
+                                &json,
+                            ])
+                            .map_err(map_sqlite_tx_err)?;
+                        inserted += 1;
+                    }
+                }
+
+                tx.commit().map_err(map_sqlite_tx_err)?;
+                Ok((chunks_written, inserted, skipped))
             })
         })
         .await
