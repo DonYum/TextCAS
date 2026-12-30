@@ -35,5 +35,5 @@ CREATE TRIGGER check_order BEFORE INSERT ON textcas_chunks
 CREATE ROLE textcas_app LOGIN;
 GRANT SELECT, INSERT ON textcas_chunks, textcas_manifests TO textcas_app;
 SQL
-cargo test --workspace --locked --features postgres -- --include-ignored
+cargo test --workspace --locked --features postgres,zstd -- --include-ignored
 python3 scripts/interop.py "${CARGO_TARGET_DIR:-target}/debug/textcas"

@@ -87,6 +87,15 @@ impl<C: ChunkStore> ChunkStore for CompressedChunkStore<C> {
             .put_with_encoding(scope, chunks, self.enabled)
             .await
     }
+    async fn put_with_encoding(
+        &self,
+        scope: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize, StoreError> {
+        self.inner.put_with_encoding(scope, chunks, compress).await
+    }
+
     async fn get_chunks(
         &self,
         scope: &str,

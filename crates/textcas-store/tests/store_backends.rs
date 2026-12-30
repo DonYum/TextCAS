@@ -1955,3 +1955,31 @@ async fn compressed_and_plain_backends() {
     mixed_codec(SqliteStore::open(dir.path().join("mix.db")).unwrap()).await;
     mixed_codec(FsStore::open(dir.path().join("fs")).unwrap()).await;
 }
+
+#[cfg(feature = "zstd")]
+#[tokio::test]
+async fn nested_codec_honors_explicit_encoding() {
+    use textcas_store::CompressedChunkStore;
+    let inner = CompressedChunkStore::new(InMemoryStore::new()).with_compression(false);
+    let plain = "a".repeat(4096);
+    let chunks = textcas_core::chunk_text(&plain, &Default::default()).chunks;
+    inner
+        .put_with_encoding("direct", &chunks, true)
+        .await
+        .unwrap();
+    let outer = CompressedChunkStore::new(inner);
+    outer.put_chunks("nested", &chunks).await.unwrap();
+    outer
+        .put_with_encoding("raw", &chunks, false)
+        .await
+        .unwrap();
+    for scope in ["direct", "nested", "raw"] {
+        let size = outer.chunk_stats(scope).await.unwrap().stored_bytes;
+        assert_eq!(size < plain.len() as u64, scope != "raw");
+        let map = outer
+            .get_chunks(scope, std::slice::from_ref(&chunks[0].hash))
+            .await
+            .unwrap();
+        assert_eq!(map[&chunks[0].hash], plain.as_bytes());
+    }
+}
