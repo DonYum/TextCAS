@@ -157,18 +157,29 @@ impl FsStore {
         }
 
         let mut inserted = 0usize;
-        for (chunk, target) in to_write {
-            if atomic_create_immutable(&target, &crate::codec::encode(&chunk.bytes, compress)?)? {
-                inserted += 1;
-            } else {
-                let existing = fs::read(&target)?;
-                let _ = verify_chunk(
-                    HashAlg::Sha256,
-                    &chunk.hash,
-                    chunk.bytes.len() as u64,
-                    &crate::codec::decode(&chunk.hash, existing)?,
-                )?;
-                bump_file_mtime(&target);
+        // Give the filesystem several pending writes per journal flush. Bound
+        // open descriptors, sync every file, and publish in original hash order.
+        for batch in to_write.chunks(32) {
+            let staged = batch
+                .iter()
+                .map(|(chunk, target)| {
+                    StagedFile::write(target, &crate::codec::encode(&chunk.bytes, compress)?)
+                })
+                .collect::<Result<Vec<_>, StoreError>>()?;
+            sync_staged(&staged)?;
+            for ((chunk, target), file) in batch.iter().zip(staged) {
+                if file.publish(target)? {
+                    inserted += 1;
+                } else {
+                    let existing = fs::read(target)?;
+                    verify_chunk(
+                        HashAlg::Sha256,
+                        &chunk.hash,
+                        chunk.bytes.len() as u64,
+                        &crate::codec::decode(&chunk.hash, existing)?,
+                    )?;
+                    bump_file_mtime(target);
+                }
             }
         }
         Ok(inserted)
@@ -378,32 +389,68 @@ impl FsStore {
 }
 
 fn atomic_create_immutable(target: &Path, data: &[u8]) -> Result<bool, StoreError> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
+    let staged = StagedFile::write(target, data)?;
+    staged.file.sync_all()?;
+    staged.publish(target)
+}
+
+// Only fsync overlaps. All temporary writes and final links stay ordered.
+// Limit parallelism to eight for a full batch and avoid spawning on small saves.
+fn sync_staged(files: &[StagedFile]) -> Result<(), StoreError> {
+    let sync = |group: &[StagedFile]| group.iter().try_for_each(|f| f.file.sync_all());
+    if files.len() <= 4 {
+        return Ok(sync(files)?);
+    }
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for group in files[4..].chunks(4) {
+            workers.push(std::thread::Builder::new().spawn_scoped(scope, move || sync(group))?);
+        }
+        sync(&files[..4])?;
+        for worker in workers {
+            worker.join().map_err(|_| StoreError::Internal("file sync worker failed".into()))??;
+        }
+        Ok(())
+    })
+}
+
+struct StagedFile {
+    file: fs::File,
+    path: TempPath,
+}
+
+// Declared after the file handle so even failed batches close before unlinking.
+struct TempPath(PathBuf);
+
+impl Drop for TempPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl StagedFile {
+    fn write(target: &Path, data: &[u8]) -> Result<Self, StoreError> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("obj");
+        let path = target.with_file_name(format!(".tmp-{name}-{pid}-{nonce}"));
+        let file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut staged = Self { file, path: TempPath(path) };
+        staged.file.write_all(data)?;
+        Ok(staged)
     }
 
-    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("obj");
-    let tmp_path = target.with_file_name(format!(".tmp-{}-{}-{}", file_name, pid, nonce));
-
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-
-    // `hard_link` fails atomically with AlreadyExists without overwriting an existing object.
-    let link_res = fs::hard_link(&tmp_path, target);
-    let _ = fs::remove_file(&tmp_path);
-
-    match link_res {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(StoreError::Io(e)),
+    fn publish(self, target: &Path) -> Result<bool, StoreError> {
+        drop(self.file);
+        // hard_link never overwrites a racing publisher.
+        match fs::hard_link(&self.path.0, target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(StoreError::Io(e)),
+        }
     }
 }
 
@@ -1442,5 +1489,30 @@ impl ChunkMaintenance for FsStore {
         })
         .await
         .map_err(|e| StoreError::Internal(format!("blocking task failed: {}", e)))?
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    #[test]
+    fn sync_and_publication_preserve_existing_files_and_clean_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("immutable");
+        let files: Vec<_> = (0..9)
+            .map(|_| StagedFile::write(&target, b"candidate").unwrap())
+            .collect();
+        sync_staged(&files).unwrap();
+        fs::write(&target, b"winner").unwrap();
+        for file in files {
+            assert!(!file.publish(&target).unwrap());
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"winner");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        let staged = StagedFile::write(&target, b"unpublished").unwrap();
+        assert!(staged.publish(&dir.path().join("missing/target")).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
