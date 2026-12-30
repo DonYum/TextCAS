@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use textcas_core::{hash_bytes, ChunkHash, ChunkPayload, HashAlg, ManifestEntry};
+use textcas_core::{
+    hash_bytes, ChunkHash, ChunkPayload, DiffOptions, HashAlg, InlineSpanKind, ManifestEntry,
+};
 use textcas_store::{
     ChunkStore, FsStore, InMemoryStore, ManifestDraft, ManifestStore, SaveOptions, SqliteStore,
     StoreError, TextCas,
@@ -166,10 +168,53 @@ where
     counter.reset();
     let diff_1_2 = cas.diff(scope_a, doc_id, 1, 2).await.expect("diff v1..v2");
     assert!(!diff_1_2.stats.is_identical);
+    assert_eq!(diff_1_2.new_version, Some(2));
     assert_eq!(diff_1_2.stats.skipped_chunks, 2);
     assert_eq!(diff_1_2.stats.loaded_chunks, 2);
     assert_eq!(counter.calls(), 1);
     assert_eq!(counter.fetched_hashes().len(), 2);
+
+    // 4b. Draft diff against v1 with context + inline options:
+    // Skips 2 unchanged chunks, loads ONLY 1 changed old chunk, writes ZERO versions/chunks,
+    // and reports exact document line numbers!
+    counter.reset();
+    let draft_opts = DiffOptions {
+        context_lines: Some(0),
+        inline_diff: true,
+    };
+    let diff_draft = cas
+        .diff_against_text(scope_a, doc_id, Some(1), &v2_text, &draft_opts)
+        .await
+        .expect("diff_against_text v1 vs draft");
+    assert!(!diff_draft.stats.is_identical);
+    assert_eq!(diff_draft.old_version, 1);
+    assert_eq!(diff_draft.new_version, None);
+    assert_eq!(diff_draft.new_label.as_deref(), Some("draft"));
+    assert_eq!(diff_draft.stats.skipped_chunks, 2);
+    assert_eq!(diff_draft.stats.loaded_chunks, 1);
+    assert_eq!(counter.calls(), 1);
+    assert_eq!(counter.fetched_hashes().len(), 1);
+    assert_eq!(diff_draft.hunks.len(), 1);
+    assert_eq!(diff_draft.hunks[0].old_start_line, Some(7));
+    assert_eq!(diff_draft.hunks[0].new_start_line, Some(7));
+    assert!(diff_draft.hunks[0]
+        .lines
+        .iter()
+        .any(|l| l.inline_spans.iter().any(|s| s.kind == InlineSpanKind::Insert)));
+    // Must not persist a new version!
+    assert_eq!(cas.list_versions(scope_a, doc_id).await.unwrap().len(), 2);
+
+    // 4c. Draft diff against latest (None) with identical text makes ZERO chunk reads!
+    counter.reset();
+    let diff_draft_same = cas
+        .diff_against_text(scope_a, doc_id, None, &v2_text, &draft_opts)
+        .await
+        .expect("diff_against_text latest identical");
+    assert!(diff_draft_same.stats.is_identical);
+    assert_eq!(diff_draft_same.old_version, 2);
+    assert_eq!(diff_draft_same.stats.skipped_chunks, 3);
+    assert_eq!(diff_draft_same.stats.loaded_chunks, 0);
+    assert_eq!(counter.calls(), 0);
 
     // 5. Restore v1 -> creates v3 reusing entries with parent_version=2 and restored_from=1
     let m3 = cas

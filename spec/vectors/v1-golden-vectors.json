@@ -441,5 +441,133 @@
         ]
       }
     }
+  ],
+  "enhanced_diff_vectors": [
+    {
+      "name": "mixed_cjk_english_context_folding_and_no_trailing_newline",
+      "old_manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "review-checklist",
+        "version": 1,
+        "parent_version": null,
+        "restored_from": null,
+        "created_at": "2026-12-30T10:00:00Z",
+        "author": "yunfeng",
+        "message": "v1",
+        "total_bytes": 206,
+        "content_hash": "0aa7c5914dafb71b167b9855d57366ab10c7744be14bd34ac1c8a1404b2a6c4f",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "# 评审清单\n\n"
+          },
+          {
+            "type": "inline",
+            "text": "1. 第一行保持不变\n2. TextCAS 支持 v1 版本回滚与 SHA-256 校验。\n3. 中间稳定行 A\n4. 中间稳定行 B\n5. 中间稳定行 C\n6. 中间稳定行 D\n7. 尾行无换行：alpha"
+          }
+        ]
+      },
+      "new_manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "review-checklist",
+        "version": 2,
+        "parent_version": 1,
+        "restored_from": null,
+        "created_at": "2026-12-30T10:05:00Z",
+        "author": "yunfeng",
+        "message": "v2",
+        "total_bytes": 204,
+        "content_hash": "cb3d54d405938187494e699bd3814c7a893fb82931097e1bf22e8ba8b350cb2c",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "# 评审清单\n\n"
+          },
+          {
+            "type": "inline",
+            "text": "1. 第一行保持不变\n2. TextCAS 支持 v2 快速回滚与 BLAKE3 校验。\n3. 中间稳定行 A\n4. 中间稳定行 B\n5. 中间稳定行 C\n6. 中间稳定行 D\n7. 尾行无换行：beta"
+          }
+        ]
+      },
+      "options": {
+        "context_lines": 1,
+        "inline_diff": true
+      },
+      "expected_hunk_headers": [
+        "@@ -3,3 +3,3 @@",
+        "@@ -8,2 +8,2 @@"
+      ],
+      "expected_unified_substrings": [
+        "-2. TextCAS 支持 [-v1-] [-版本-]回滚与 [-SHA-256-] 校验。",
+        "+2. TextCAS 支持 {+v2+} {+快速+}回滚与 {+BLAKE3+} 校验。",
+        "-7. 尾行无换行：[-alpha-]",
+        "+7. 尾行无换行：{+beta+}",
+        "\\ No newline at end of file"
+      ]
+    }
+  ],
+  "draft_diff_vectors": [
+    {
+      "name": "draft_preview_skips_unchanged_chunks_with_exact_lines",
+      "base_manifest": {
+        "schema": 1,
+        "hash_alg": "sha256",
+        "scope_id": "tenant-alpha",
+        "doc_id": "architecture-charter",
+        "version": 1,
+        "parent_version": null,
+        "restored_from": null,
+        "created_at": "2026-12-30T09:02:00Z",
+        "author": "yunfeng",
+        "message": "v1",
+        "total_bytes": 1077,
+        "content_hash": "d47a3516ea50b2de2aa5d80dc1f727d4c0efbc2ac0e3be8f6867a8e62499495c",
+        "entries": [
+          {
+            "type": "inline",
+            "text": "# 1. 背景\n\n"
+          },
+          {
+            "type": "chunk",
+            "hash": "0c5e7703175762e1b92406c3b05a317727f19a4160d97baa121915e416a83bff",
+            "size": 376
+          },
+          {
+            "type": "inline",
+            "text": "## 2. 核心原则\n\n"
+          },
+          {
+            "type": "chunk",
+            "hash": "689afe71036a7c8aacc622a659e0419d5dc5c5832cc6025872ac5bd6046ea424",
+            "size": 399
+          },
+          {
+            "type": "chunk",
+            "hash": "1e5516980f1c8a86029c7139f64b28e8089f17750ee626093c35b5d0ab3b1e08",
+            "size": 269
+          }
+        ]
+      },
+      "draft_text": "# 1. 背景\n\nTextCAS 是一个面向文档协作、项目治理与 AI 智能体系统的独立内容寻址文本版本存储内核。它将每版文本表示为结构化 Manifest：短段落直接内联以避免哈希与索引开销，长段落按内容哈希落入不可变内容块存储，从而在保留完整历史审计链的同时实现跨版本块复用与两阶段并发 Diff。\n\n## 2. 核心原则\n\n为了避免多租户环境下的跨租户哈希探测风险，所有内容块存储键必须绑定租户作用域（scope_id + hash），绝不允许无作用域的裸哈希全局查询。同时，历史版本按不可变审计账本只增不删，任意历史版本的回滚均通过追加一个新版本完成，新版本可直接复用目标版本的 Manifest 条目并记录 restored_from 审计来源。\n\n```rust\n// Sample code block exceeding 256 bytes so it becomes a content-addressed chunk.\npub fn verify_chunk(expected_hash: &str, payload: &[u8]) -> bool {\n    let actual = sha256_hex(payload);\n    actual == expected_hash && std::str::from_utf8(payload).is_ok()\n}\n```\n",
+      "expected_required_hashes": [
+        "689afe71036a7c8aacc622a659e0419d5dc5c5832cc6025872ac5bd6046ea424"
+      ],
+      "expected_skipped_chunks": 2,
+      "changed_chunks_only": {
+        "689afe71036a7c8aacc622a659e0419d5dc5c5832cc6025872ac5bd6046ea424": "为了避免多租户环境下的跨租户哈希探测风险，所有内容块存储键必须绑定租户作用域（scope_id + hash），绝不允许无作用域的裸哈希全局查询。同时，历史版本按不可变审计账本只增不删，任意历史版本的回滚均通过追加一个新版本完成，新版本可直接复用目标版本的 Manifest 条目而无需重写内容块。\n\n"
+      },
+      "expected_old_start_line": 7,
+      "expected_new_start_line": 7,
+      "expected_unified_substrings": [
+        "+++ tenant-alpha/architecture-charter@draft",
+        "@@ -7,1 +7,1 @@",
+        "[-而无需重写内容块-]",
+        "{+并记录 restored_from 审计来源+}"
+      ]
+    }
   ]
 }

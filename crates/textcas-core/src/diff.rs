@@ -5,8 +5,9 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use similar::{capture_diff_slices, Algorithm, ChangeTag, DiffOp, TextDiff};
 
+use crate::chunker::{chunk_text, ChunkConfig};
 use crate::error::CoreError;
-use crate::hash::{hash_str, ChunkHash};
+use crate::hash::{hash_str, ChunkHash, HashAlg};
 use crate::manifest::{Manifest, ManifestEntry};
 use crate::reconstruct::verify_chunk;
 
@@ -41,7 +42,7 @@ pub struct DiffPlanStats {
     pub changed_segments: usize,
 }
 
-/// Output of Stage-1 Sans-I/O diff planning (`plan_diff`).
+/// Output of Stage-1 Sans-I/O diff planning (`plan_diff` / `plan_diff_against_text`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffPlan {
     pub segments: Vec<PlanSegment>,
@@ -55,6 +56,18 @@ impl DiffPlan {
     }
 }
 
+/// Configuration for Stage-2 fine-grained diff execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiffOptions {
+    /// Maximum unchanged context lines kept around changes within each changed span.
+    /// `None` emits all lines of each changed span (preserving v0.1 behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<usize>,
+    /// Compute inline word/CJK-level highlight spans on paired deleted/inserted lines.
+    #[serde(default)]
+    pub inline_diff: bool,
+}
+
 /// Line-level change tag inside a Stage-2 [`DiffHunk`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,20 +77,54 @@ pub enum DiffLineKind {
     Insert,
 }
 
+/// Inline highlight tag within a [`DiffLine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineSpanKind {
+    Equal,
+    Delete,
+    Insert,
+}
+
+/// UTF-8 byte range within [`DiffLine::text`] representing an inline word/CJK diff span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSpan {
+    pub kind: InlineSpanKind,
+    pub byte_range: Range<usize>,
+}
+
 /// A single line inside a [`DiffHunk`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub text: String,
+    /// Optional inline word/CJK-level highlight spans (populated when `DiffOptions::inline_diff`
+    /// is enabled on paired deleted/inserted lines).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_spans: Vec<InlineSpan>,
 }
 
-/// Fine-grained line diff for one changed manifest span.
+/// Fine-grained line diff for one hunk inside a changed manifest span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffHunk {
     pub old_entry_range: Range<usize>,
     pub new_entry_range: Range<usize>,
     pub old_byte_range: Range<u64>,
     pub new_byte_range: Range<u64>,
+    /// 1-based starting line number in the old document (or `0` / preceding line on pure insert),
+    /// populated when all preceding entries have known line counts without loading skipped chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_start_line: Option<usize>,
+    /// Number of old-side lines covered by this hunk.
+    #[serde(default)]
+    pub old_line_count: usize,
+    /// 1-based starting line number in the new document (or `0` / preceding line on pure delete),
+    /// populated when all preceding entries have known line counts without loading skipped chunks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_start_line: Option<usize>,
+    /// Number of new-side lines covered by this hunk.
+    #[serde(default)]
+    pub new_line_count: usize,
     pub lines: Vec<DiffLine>,
 }
 
@@ -92,13 +139,18 @@ pub struct DiffStats {
     pub deleted_lines: usize,
 }
 
-/// Output of Stage-2 Sans-I/O diff execution (`execute_diff`).
+/// Output of Stage-2 Sans-I/O diff execution (`execute_diff` / `execute_diff_with_options` /
+/// `execute_diff_against_text`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffResult {
     pub scope_id: String,
     pub doc_id: String,
     pub old_version: u64,
-    pub new_version: u64,
+    /// Target version number for version-to-version diffs, or `None` for unpersisted draft diffs.
+    pub new_version: Option<u64>,
+    /// Optional label for the new target (e.g. `"draft"` for unpersisted draft diffs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_label: Option<String>,
     pub hunks: Vec<DiffHunk>,
     pub stats: DiffStats,
 }
@@ -121,21 +173,78 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
         });
     }
 
+    plan_entries(
+        old.hash_alg,
+        &old.entries,
+        old.total_bytes,
+        &old.content_hash,
+        &new.entries,
+        new.total_bytes,
+        &new.content_hash,
+        true,
+    )
+}
+
+/// **Stage 1 (Zero I/O)**: Plan a two-stage diff between a stored [`Manifest`] and an
+/// unpersisted `draft_text` without writing anything to storage.
+///
+/// `draft_text` is chunked in memory with `chunk_config`; unchanged chunks in `manifest` are
+/// skipped immediately and never added to [`DiffPlan::required_hashes`]. Only changed chunks
+/// referenced by `manifest` are requested, because `draft_text` is already available in memory.
+pub fn plan_diff_against_text(
+    manifest: &Manifest,
+    draft_text: &str,
+    chunk_config: &ChunkConfig,
+) -> Result<DiffPlan, CoreError> {
+    manifest.validate_structure()?;
+    manifest.ensure_v01_entries_supported()?;
+
+    if manifest.hash_alg != chunk_config.hash_alg {
+        return Err(CoreError::HashAlgorithmMismatch {
+            old: manifest.hash_alg,
+            new: chunk_config.hash_alg,
+        });
+    }
+
+    let draft_chunked = chunk_text(draft_text, chunk_config);
+
+    plan_entries(
+        manifest.hash_alg,
+        &manifest.entries,
+        manifest.total_bytes,
+        &manifest.content_hash,
+        &draft_chunked.entries,
+        draft_chunked.total_bytes,
+        &draft_chunked.content_hash,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_entries(
+    alg: HashAlg,
+    old_entries: &[ManifestEntry],
+    old_total_bytes: u64,
+    old_content_hash: &ChunkHash,
+    new_entries: &[ManifestEntry],
+    new_total_bytes: u64,
+    new_content_hash: &ChunkHash,
+    collect_new_chunks: bool,
+) -> Result<DiffPlan, CoreError> {
     // Fast path: identical full-document content_hash skips all chunk I/O.
-    if old.content_hash == new.content_hash && old.total_bytes == new.total_bytes {
-        let skipped_chunks = old
-            .entries
+    if old_content_hash == new_content_hash && old_total_bytes == new_total_bytes {
+        let skipped_chunks = old_entries
             .iter()
             .filter(|e| matches!(e, ManifestEntry::Chunk { .. }))
             .count();
-        let segments = if old.entries.is_empty() && new.entries.is_empty() {
+        let segments = if old_entries.is_empty() && new_entries.is_empty() {
             Vec::new()
         } else {
             vec![PlanSegment::Unchanged {
-                old_entry_range: 0..old.entries.len(),
-                new_entry_range: 0..new.entries.len(),
-                old_byte_range: 0..old.total_bytes,
-                new_byte_range: 0..new.total_bytes,
+                old_entry_range: 0..old_entries.len(),
+                new_entry_range: 0..new_entries.len(),
+                old_byte_range: 0..old_total_bytes,
+                new_byte_range: 0..new_total_bytes,
                 skipped_chunks,
             }]
         };
@@ -144,7 +253,7 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
             required_hashes: Vec::new(),
             stats: DiffPlanStats {
                 is_identical: true,
-                unchanged_entries: old.entries.len(),
+                unchanged_entries: old_entries.len(),
                 skipped_chunks,
                 required_unique_chunks: 0,
                 changed_segments: 0,
@@ -152,19 +261,17 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
         });
     }
 
-    let old_sigs: Vec<ChunkHash> = old
-        .entries
+    let old_sigs: Vec<ChunkHash> = old_entries
         .iter()
-        .map(|e| entry_signature(old.hash_alg, e))
+        .map(|e| entry_signature(alg, e))
         .collect::<Result<_, _>>()?;
-    let new_sigs: Vec<ChunkHash> = new
-        .entries
+    let new_sigs: Vec<ChunkHash> = new_entries
         .iter()
-        .map(|e| entry_signature(new.hash_alg, e))
+        .map(|e| entry_signature(alg, e))
         .collect::<Result<_, _>>()?;
 
-    let old_offsets = compute_byte_offsets(&old.entries);
-    let new_offsets = compute_byte_offsets(&new.entries);
+    let old_offsets = compute_byte_offsets(old_entries);
+    let new_offsets = compute_byte_offsets(new_entries);
 
     let ops = capture_diff_slices(Algorithm::Patience, &old_sigs, &new_sigs);
 
@@ -183,7 +290,7 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
             } => {
                 let old_range = old_index..(old_index + len);
                 let new_range = new_index..(new_index + len);
-                let chunk_count = old.entries[old_range.clone()]
+                let chunk_count = old_entries[old_range.clone()]
                     .iter()
                     .filter(|e| matches!(e, ManifestEntry::Chunk { .. }))
                     .count();
@@ -204,7 +311,7 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
             } => {
                 let old_range = old_index..(old_index + old_len);
                 let new_range = new_index..new_index;
-                collect_chunk_hashes(&old.entries[old_range.clone()], &mut required_set);
+                collect_chunk_hashes(&old_entries[old_range.clone()], &mut required_set);
                 changed_segments += 1;
                 segments.push(PlanSegment::Changed {
                     old_byte_range: old_offsets[old_range.start]..old_offsets[old_range.end],
@@ -220,7 +327,9 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
             } => {
                 let old_range = old_index..old_index;
                 let new_range = new_index..(new_index + new_len);
-                collect_chunk_hashes(&new.entries[new_range.clone()], &mut required_set);
+                if collect_new_chunks {
+                    collect_chunk_hashes(&new_entries[new_range.clone()], &mut required_set);
+                }
                 changed_segments += 1;
                 segments.push(PlanSegment::Changed {
                     old_byte_range: old_offsets[old_range.start]..old_offsets[old_range.end],
@@ -237,8 +346,10 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
             } => {
                 let old_range = old_index..(old_index + old_len);
                 let new_range = new_index..(new_index + new_len);
-                collect_chunk_hashes(&old.entries[old_range.clone()], &mut required_set);
-                collect_chunk_hashes(&new.entries[new_range.clone()], &mut required_set);
+                collect_chunk_hashes(&old_entries[old_range.clone()], &mut required_set);
+                if collect_new_chunks {
+                    collect_chunk_hashes(&new_entries[new_range.clone()], &mut required_set);
+                }
                 changed_segments += 1;
                 segments.push(PlanSegment::Changed {
                     old_byte_range: old_offsets[old_range.start]..old_offsets[old_range.end],
@@ -267,61 +378,116 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
 }
 
 /// **Stage 2 (Pure Compute)**: Compute fine-grained line diffs over only the changed spans
-/// identified by `plan`, verifying every referenced chunk hash in `chunks`.
+/// identified by `plan`, verifying every referenced chunk hash in `chunks`, using default
+/// [`DiffOptions`].
 pub fn execute_diff(
     old: &Manifest,
     new: &Manifest,
     plan: &DiffPlan,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
 ) -> Result<DiffResult, CoreError> {
+    execute_diff_with_options(old, new, plan, chunks, &DiffOptions::default())
+}
+
+/// **Stage 2 (Pure Compute)**: Compute fine-grained line diffs over only the changed spans
+/// identified by `plan` with configurable [`DiffOptions`] (context folding and inline word/CJK
+/// highlight spans).
+///
+/// Exact 1-based document line numbers (`old_start_line` / `new_start_line`) are populated
+/// whenever all preceding entries have known newline counts without loading skipped chunks
+/// (for example inline entries, or unchanged chunks already present in `chunks`).
+pub fn execute_diff_with_options(
+    old: &Manifest,
+    new: &Manifest,
+    plan: &DiffPlan,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+    options: &DiffOptions,
+) -> Result<DiffResult, CoreError> {
     old.validate_structure()?;
     new.validate_structure()?;
     old.ensure_v01_entries_supported()?;
     new.ensure_v01_entries_supported()?;
 
+    if old.hash_alg != new.hash_alg {
+        return Err(CoreError::HashAlgorithmMismatch {
+            old: old.hash_alg,
+            new: new.hash_alg,
+        });
+    }
+
     let mut hunks = Vec::new();
     let mut added_lines = 0usize;
     let mut deleted_lines = 0usize;
+    let mut base_old_newlines: Option<usize> = Some(0);
+    let mut base_new_newlines: Option<usize> = Some(0);
 
     for segment in &plan.segments {
-        if let PlanSegment::Changed {
-            old_entry_range,
-            new_entry_range,
-            old_byte_range,
-            new_byte_range,
-        } = segment
-        {
-            let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
-            let new_text = assemble_slice(new, new_entry_range.clone(), chunks)?;
+        match segment {
+            PlanSegment::Unchanged {
+                old_entry_range,
+                new_entry_range,
+                ..
+            } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                validate_entry_range("new", new_entry_range, new.entries.len())?;
 
-            let text_diff = TextDiff::from_lines(&old_text, &new_text);
-            let mut lines = Vec::new();
-            for change in text_diff.iter_all_changes() {
-                let kind = match change.tag() {
-                    ChangeTag::Equal => DiffLineKind::Equal,
-                    ChangeTag::Delete => {
-                        deleted_lines += 1;
-                        DiffLineKind::Delete
+                if base_old_newlines.is_some() || base_new_newlines.is_some() {
+                    let seg_newlines = count_unchanged_pair_newlines(
+                        old,
+                        old_entry_range.clone(),
+                        new,
+                        new_entry_range.clone(),
+                        chunks,
+                    )?;
+                    match seg_newlines {
+                        Some(n) => {
+                            if let Some(ref mut v) = base_old_newlines {
+                                *v += n;
+                            }
+                            if let Some(ref mut v) = base_new_newlines {
+                                *v += n;
+                            }
+                        }
+                        None => {
+                            base_old_newlines = None;
+                            base_new_newlines = None;
+                        }
                     }
-                    ChangeTag::Insert => {
-                        added_lines += 1;
-                        DiffLineKind::Insert
-                    }
-                };
-                lines.push(DiffLine {
-                    kind,
-                    text: change.value().to_string(),
-                });
+                }
             }
+            PlanSegment::Changed {
+                old_entry_range,
+                new_entry_range,
+                old_byte_range,
+                new_byte_range,
+            } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                validate_entry_range("new", new_entry_range, new.entries.len())?;
 
-            if lines.iter().any(|l| l.kind != DiffLineKind::Equal) {
-                hunks.push(DiffHunk {
-                    old_entry_range: old_entry_range.clone(),
-                    new_entry_range: new_entry_range.clone(),
-                    old_byte_range: old_byte_range.clone(),
-                    new_byte_range: new_byte_range.clone(),
-                    lines,
-                });
+                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
+                let new_text = assemble_slice(new, new_entry_range.clone(), chunks)?;
+
+                diff_changed_segment(
+                    &old_text,
+                    &new_text,
+                    old_entry_range.clone(),
+                    new_entry_range.clone(),
+                    old_byte_range.clone(),
+                    new_byte_range.clone(),
+                    base_old_newlines,
+                    base_new_newlines,
+                    options,
+                    &mut hunks,
+                    &mut added_lines,
+                    &mut deleted_lines,
+                );
+
+                if let Some(ref mut v) = base_old_newlines {
+                    *v += count_newlines(&old_text);
+                }
+                if let Some(ref mut v) = base_new_newlines {
+                    *v += count_newlines(&new_text);
+                }
             }
         }
     }
@@ -340,13 +506,107 @@ pub fn execute_diff(
         scope_id: new.scope_id.clone(),
         doc_id: new.doc_id.clone(),
         old_version: old.version,
-        new_version: new.version,
+        new_version: Some(new.version),
+        new_label: None,
+        hunks,
+        stats,
+    })
+}
+
+/// **Stage 2 (Pure Compute)**: Compute fine-grained diffs between a stored [`Manifest`] and an
+/// unpersisted `draft_text` using a `plan` produced by [`plan_diff_against_text`].
+///
+/// Only chunks referenced in `plan.required_hashes()` (changed chunks from `old`) are verified
+/// and read from `chunks`. Because every unchanged segment is byte-identical to its corresponding
+/// slice of `draft_text`, exact document-level `old_start_line` and `new_start_line` are always
+/// computed with zero unchanged-chunk I/O.
+pub fn execute_diff_against_text(
+    old: &Manifest,
+    draft_text: &str,
+    plan: &DiffPlan,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+    options: &DiffOptions,
+) -> Result<DiffResult, CoreError> {
+    old.validate_structure()?;
+    old.ensure_v01_entries_supported()?;
+
+    let mut hunks = Vec::new();
+    let mut added_lines = 0usize;
+    let mut deleted_lines = 0usize;
+    let mut base_old_newlines: usize = 0;
+    let mut base_new_newlines: usize = 0;
+
+    for segment in &plan.segments {
+        match segment {
+            PlanSegment::Unchanged {
+                old_entry_range,
+                new_byte_range,
+                ..
+            } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                let unchanged_slice = slice_draft_text(draft_text, new_byte_range)?;
+                let nl = count_newlines(unchanged_slice);
+                base_old_newlines += nl;
+                base_new_newlines += nl;
+            }
+            PlanSegment::Changed {
+                old_entry_range,
+                new_entry_range,
+                old_byte_range,
+                new_byte_range,
+            } => {
+                validate_entry_range("old", old_entry_range, old.entries.len())?;
+                let old_text = assemble_slice(old, old_entry_range.clone(), chunks)?;
+                let new_text = slice_draft_text(draft_text, new_byte_range)?;
+
+                diff_changed_segment(
+                    &old_text,
+                    new_text,
+                    old_entry_range.clone(),
+                    new_entry_range.clone(),
+                    old_byte_range.clone(),
+                    new_byte_range.clone(),
+                    Some(base_old_newlines),
+                    Some(base_new_newlines),
+                    options,
+                    &mut hunks,
+                    &mut added_lines,
+                    &mut deleted_lines,
+                );
+
+                base_old_newlines += count_newlines(&old_text);
+                base_new_newlines += count_newlines(new_text);
+            }
+        }
+    }
+
+    let is_identical = hunks.is_empty();
+    let stats = DiffStats {
+        is_identical,
+        skipped_chunks: plan.stats.skipped_chunks,
+        loaded_chunks: plan.required_hashes.len(),
+        hunks: hunks.len(),
+        added_lines,
+        deleted_lines,
+    };
+
+    Ok(DiffResult {
+        scope_id: old.scope_id.clone(),
+        doc_id: old.doc_id.clone(),
+        old_version: old.version,
+        new_version: None,
+        new_label: Some("draft".to_string()),
         hunks,
         stats,
     })
 }
 
 /// Format a [`DiffResult`] as human-readable unified diff text.
+///
+/// Emits standard `@@ -L,C +L,C @@` headers whenever exact document-level line numbers are
+/// available (falling back to byte/entry coordinates when preceding unchanged chunks were
+/// skipped), and renders `[-deleted-]` / `{+inserted+}` inline markers when inline spans are
+/// present on changed lines.
 pub fn format_unified_diff(result: &DiffResult) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -354,11 +614,15 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
         "--- {}/{}@v{}",
         result.scope_id, result.doc_id, result.old_version
     );
-    let _ = writeln!(
-        out,
-        "+++ {}/{}@v{}",
-        result.scope_id, result.doc_id, result.new_version
-    );
+    match result.new_version {
+        Some(v) => {
+            let _ = writeln!(out, "+++ {}/{}@v{}", result.scope_id, result.doc_id, v);
+        }
+        None => {
+            let label = result.new_label.as_deref().unwrap_or("draft");
+            let _ = writeln!(out, "+++ {}/{}@{}", result.scope_id, result.doc_id, label);
+        }
+    }
 
     if result.stats.is_identical {
         let _ = writeln!(
@@ -370,18 +634,29 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
     }
 
     for hunk in &result.hunks {
-        let _ = writeln!(
-            out,
-            "@@ bytes -{}..{} +{}..{} (entries -{}..{} +{}..{}) @@",
-            hunk.old_byte_range.start,
-            hunk.old_byte_range.end,
-            hunk.new_byte_range.start,
-            hunk.new_byte_range.end,
-            hunk.old_entry_range.start,
-            hunk.old_entry_range.end,
-            hunk.new_entry_range.start,
-            hunk.new_entry_range.end,
-        );
+        match (hunk.old_start_line, hunk.new_start_line) {
+            (Some(old_start), Some(new_start)) => {
+                let _ = writeln!(
+                    out,
+                    "@@ -{},{} +{},{} @@",
+                    old_start, hunk.old_line_count, new_start, hunk.new_line_count
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "@@ bytes -{}..{} +{}..{} (entries -{}..{} +{}..{}) @@",
+                    hunk.old_byte_range.start,
+                    hunk.old_byte_range.end,
+                    hunk.new_byte_range.start,
+                    hunk.new_byte_range.end,
+                    hunk.old_entry_range.start,
+                    hunk.old_entry_range.end,
+                    hunk.new_entry_range.start,
+                    hunk.new_entry_range.end,
+                );
+            }
+        }
         for line in &hunk.lines {
             let prefix = match line.kind {
                 DiffLineKind::Equal => ' ',
@@ -389,10 +664,14 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
                 DiffLineKind::Insert => '+',
             };
             out.push(prefix);
-            out.push_str(&line.text);
-            if !line.text.ends_with('\n') {
-                out.push('\n');
-                out.push_str("\\ No newline at end of file\n");
+            if line.inline_spans.is_empty() {
+                out.push_str(&line.text);
+                if !line.text.ends_with('\n') {
+                    out.push('\n');
+                    out.push_str("\\ No newline at end of file\n");
+                }
+            } else {
+                render_inline_marked_line(&line.text, &line.inline_spans, &mut out);
             }
         }
     }
@@ -409,7 +688,512 @@ pub fn format_unified_diff(result: &DiffResult) -> String {
     out
 }
 
-fn entry_signature(alg: crate::hash::HashAlg, entry: &ManifestEntry) -> Result<ChunkHash, CoreError> {
+#[allow(clippy::too_many_arguments)]
+fn diff_changed_segment(
+    old_text: &str,
+    new_text: &str,
+    old_entry_range: Range<usize>,
+    new_entry_range: Range<usize>,
+    old_byte_range: Range<u64>,
+    new_byte_range: Range<u64>,
+    base_old_newlines: Option<usize>,
+    base_new_newlines: Option<usize>,
+    options: &DiffOptions,
+    hunks: &mut Vec<DiffHunk>,
+    added_lines: &mut usize,
+    deleted_lines: &mut usize,
+) {
+    let text_diff = TextDiff::from_lines(old_text, new_text);
+    let old_line_offsets = compute_line_byte_offsets(old_byte_range.start, text_diff.old_slices());
+    let new_line_offsets = compute_line_byte_offsets(new_byte_range.start, text_diff.new_slices());
+
+    let groups: Vec<Vec<DiffOp>> = match options.context_lines {
+        Some(radius) => text_diff.grouped_ops(radius),
+        None => {
+            let ops = text_diff.ops();
+            if ops.is_empty() {
+                Vec::new()
+            } else {
+                vec![ops.to_vec()]
+            }
+        }
+    };
+
+    for group in groups {
+        let Some(first) = group.first() else {
+            continue;
+        };
+        let Some(last) = group.last() else {
+            continue;
+        };
+
+        let old_line_start_idx = first.old_range().start;
+        let old_line_end_idx = last.old_range().end;
+        let new_line_start_idx = first.new_range().start;
+        let new_line_end_idx = last.new_range().end;
+
+        let mut lines = Vec::new();
+        let mut group_added = 0usize;
+        let mut group_deleted = 0usize;
+
+        for op in &group {
+            for change in text_diff.iter_changes(op) {
+                let kind = match change.tag() {
+                    ChangeTag::Equal => DiffLineKind::Equal,
+                    ChangeTag::Delete => {
+                        group_deleted += 1;
+                        DiffLineKind::Delete
+                    }
+                    ChangeTag::Insert => {
+                        group_added += 1;
+                        DiffLineKind::Insert
+                    }
+                };
+                lines.push(DiffLine {
+                    kind,
+                    text: change.value().to_string(),
+                    inline_spans: Vec::new(),
+                });
+            }
+        }
+
+        if group_added == 0 && group_deleted == 0 {
+            continue;
+        }
+
+        if options.inline_diff {
+            annotate_inline_spans(&mut lines);
+        }
+
+        *added_lines += group_added;
+        *deleted_lines += group_deleted;
+
+        let old_line_count = old_line_end_idx - old_line_start_idx;
+        let new_line_count = new_line_end_idx - new_line_start_idx;
+
+        let old_start_line = base_old_newlines.map(|base| {
+            if old_line_count == 0 {
+                base + old_line_start_idx
+            } else {
+                base + old_line_start_idx + 1
+            }
+        });
+        let new_start_line = base_new_newlines.map(|base| {
+            if new_line_count == 0 {
+                base + new_line_start_idx
+            } else {
+                base + new_line_start_idx + 1
+            }
+        });
+
+        hunks.push(DiffHunk {
+            old_entry_range: old_entry_range.clone(),
+            new_entry_range: new_entry_range.clone(),
+            old_byte_range: old_line_offsets[old_line_start_idx]
+                ..old_line_offsets[old_line_end_idx],
+            new_byte_range: new_line_offsets[new_line_start_idx]
+                ..new_line_offsets[new_line_end_idx],
+            old_start_line,
+            old_line_count,
+            new_start_line,
+            new_line_count,
+            lines,
+        });
+    }
+}
+
+fn annotate_inline_spans(lines: &mut [DiffLine]) {
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].kind != DiffLineKind::Delete {
+            i += 1;
+            continue;
+        }
+        let del_start = i;
+        while i < lines.len() && lines[i].kind == DiffLineKind::Delete {
+            i += 1;
+        }
+        let del_end = i;
+
+        let ins_start = i;
+        while i < lines.len() && lines[i].kind == DiffLineKind::Insert {
+            i += 1;
+        }
+        let ins_end = i;
+
+        let pair_count = (del_end - del_start).min(ins_end - ins_start);
+        for k in 0..pair_count {
+            let del_idx = del_start + k;
+            let ins_idx = ins_start + k;
+            let (old_spans, new_spans) =
+                compute_inline_spans(&lines[del_idx].text, &lines[ins_idx].text);
+            lines[del_idx].inline_spans = old_spans;
+            lines[ins_idx].inline_spans = new_spans;
+        }
+    }
+}
+
+/// Compute UTF-8 byte-range inline spans for a pair of deleted and inserted lines using hybrid
+/// tokenization (ASCII/non-CJK words grouped, CJK characters per-char, whitespace/punctuation
+/// preserved losslessly).
+fn compute_inline_spans(old_line: &str, new_line: &str) -> (Vec<InlineSpan>, Vec<InlineSpan>) {
+    let (old_body, old_nl) = split_line_ending(old_line);
+    let (new_body, new_nl) = split_line_ending(new_line);
+
+    let old_tokens = tokenize_inline(old_body);
+    let new_tokens = tokenize_inline(new_body);
+
+    let old_slices: Vec<&str> = old_tokens.iter().map(|t| t.text).collect();
+    let new_slices: Vec<&str> = new_tokens.iter().map(|t| t.text).collect();
+
+    let ops = capture_diff_slices(Algorithm::Myers, &old_slices, &new_slices);
+
+    let mut old_spans: Vec<InlineSpan> = Vec::new();
+    let mut new_spans: Vec<InlineSpan> = Vec::new();
+
+    for op in ops {
+        match op {
+            DiffOp::Equal {
+                old_index,
+                new_index,
+                len,
+            } => {
+                if len > 0 {
+                    let old_range = old_tokens[old_index].range.start
+                        ..old_tokens[old_index + len - 1].range.end;
+                    let new_range = new_tokens[new_index].range.start
+                        ..new_tokens[new_index + len - 1].range.end;
+                    push_merged_span(&mut old_spans, InlineSpanKind::Equal, old_range);
+                    push_merged_span(&mut new_spans, InlineSpanKind::Equal, new_range);
+                }
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                if old_len > 0 {
+                    let old_range = old_tokens[old_index].range.start
+                        ..old_tokens[old_index + old_len - 1].range.end;
+                    push_merged_span(&mut old_spans, InlineSpanKind::Delete, old_range);
+                }
+            }
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                if new_len > 0 {
+                    let new_range = new_tokens[new_index].range.start
+                        ..new_tokens[new_index + new_len - 1].range.end;
+                    push_merged_span(&mut new_spans, InlineSpanKind::Insert, new_range);
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                if old_len > 0 {
+                    let old_range = old_tokens[old_index].range.start
+                        ..old_tokens[old_index + old_len - 1].range.end;
+                    push_merged_span(&mut old_spans, InlineSpanKind::Delete, old_range);
+                }
+                if new_len > 0 {
+                    let new_range = new_tokens[new_index].range.start
+                        ..new_tokens[new_index + new_len - 1].range.end;
+                    push_merged_span(&mut new_spans, InlineSpanKind::Insert, new_range);
+                }
+            }
+        }
+    }
+
+    // Account for trailing line endings so spans cleanly cover `0..line.len()`.
+    if old_nl == new_nl {
+        if !old_nl.is_empty() {
+            push_merged_span(
+                &mut old_spans,
+                InlineSpanKind::Equal,
+                old_body.len()..old_line.len(),
+            );
+            push_merged_span(
+                &mut new_spans,
+                InlineSpanKind::Equal,
+                new_body.len()..new_line.len(),
+            );
+        }
+    } else {
+        if !old_nl.is_empty() {
+            push_merged_span(
+                &mut old_spans,
+                InlineSpanKind::Delete,
+                old_body.len()..old_line.len(),
+            );
+        }
+        if !new_nl.is_empty() {
+            push_merged_span(
+                &mut new_spans,
+                InlineSpanKind::Insert,
+                new_body.len()..new_line.len(),
+            );
+        }
+    }
+
+    (old_spans, new_spans)
+}
+
+fn push_merged_span(spans: &mut Vec<InlineSpan>, kind: InlineSpanKind, range: Range<usize>) {
+    if range.start >= range.end {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.kind == kind && last.byte_range.end == range.start {
+            last.byte_range.end = range.end;
+            return;
+        }
+    }
+    spans.push(InlineSpan {
+        kind,
+        byte_range: range,
+    });
+}
+
+#[derive(Debug, Clone)]
+struct InlineToken<'a> {
+    text: &'a str,
+    range: Range<usize>,
+}
+
+/// Hybrid word/CJK tokenizer:
+/// - Consecutive non-CJK alphanumeric / `_` characters form one word token (e.g. `TextCAS`, `v2`).
+/// - Consecutive horizontal spaces/tabs form one whitespace token.
+/// - Each CJK ideograph / Kana / Hangul character is its own token for fine-grained CJK diffs.
+/// - Punctuation, symbols, and emoji are individual tokens.
+fn tokenize_inline(s: &str) -> Vec<InlineToken<'_>> {
+    let mut tokens = Vec::new();
+    let mut chars = s.char_indices().peekable();
+
+    while let Some((start, ch)) = chars.next() {
+        if is_word_char(ch) {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if is_word_char(next_ch) {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(InlineToken {
+                text: &s[start..end],
+                range: start..end,
+            });
+        } else if ch == ' ' || ch == '\t' {
+            let mut end = start + ch.len_utf8();
+            while let Some(&(idx, next_ch)) = chars.peek() {
+                if next_ch == ' ' || next_ch == '\t' {
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(InlineToken {
+                text: &s[start..end],
+                range: start..end,
+            });
+        } else {
+            let end = start + ch.len_utf8();
+            tokens.push(InlineToken {
+                text: &s[start..end],
+                range: start..end,
+            });
+        }
+    }
+
+    tokens
+}
+
+fn is_word_char(c: char) -> bool {
+    (c.is_alphanumeric() || c == '_') && !is_cjk_char(c)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x3040..=0x30FF // Hiragana & Katakana
+        | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+        | 0x1100..=0x11FF // Hangul Jamo
+        | 0xAC00..=0xD7AF // Hangul Syllables
+        | 0x20000..=0x323AF // CJK Unified Ideographs Extensions B-G
+    )
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn render_inline_marked_line(line: &str, spans: &[InlineSpan], out: &mut String) {
+    let (body, nl) = split_line_ending(line);
+    let body_len = body.len();
+
+    for span in spans {
+        let start = span.byte_range.start.min(body_len);
+        let end = span.byte_range.end.min(body_len);
+        if start >= end || !body.is_char_boundary(start) || !body.is_char_boundary(end) {
+            continue;
+        }
+        let slice = &body[start..end];
+        match span.kind {
+            InlineSpanKind::Equal => out.push_str(slice),
+            InlineSpanKind::Delete => {
+                out.push_str("[-");
+                out.push_str(slice);
+                out.push_str("-]");
+            }
+            InlineSpanKind::Insert => {
+                out.push_str("{+");
+                out.push_str(slice);
+                out.push_str("+}");
+            }
+        }
+    }
+
+    if nl.is_empty() {
+        out.push('\n');
+        out.push_str("\\ No newline at end of file\n");
+    } else {
+        out.push_str(nl);
+    }
+}
+
+fn count_newlines(text: &str) -> usize {
+    text.as_bytes().iter().filter(|&&b| b == b'\n').count()
+}
+
+fn count_unchanged_pair_newlines(
+    old: &Manifest,
+    old_range: Range<usize>,
+    new: &Manifest,
+    new_range: Range<usize>,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+) -> Result<Option<usize>, CoreError> {
+    if old_range.len() == new_range.len() {
+        let mut total = 0usize;
+        for (old_entry, new_entry) in old.entries[old_range]
+            .iter()
+            .zip(new.entries[new_range].iter())
+        {
+            match (old_entry, new_entry) {
+                (ManifestEntry::Inline { text }, _) | (_, ManifestEntry::Inline { text }) => {
+                    total += count_newlines(text);
+                }
+                (ManifestEntry::Chunk { hash, size }, _) => {
+                    if let Some(bytes) = chunks.get(hash) {
+                        let verified = verify_chunk(old.hash_alg, hash, *size, bytes)?;
+                        total += count_newlines(verified);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                (ManifestEntry::Tree { .. }, _) => {
+                    return Err(CoreError::UnsupportedEntryType("tree"));
+                }
+            }
+        }
+        Ok(Some(total))
+    } else {
+        // Fast-path identical full document with different entry counts (e.g. different chunking
+        // thresholds): try counting via `old` first, then fall back to `new`.
+        if let Some(n) = try_count_entries_newlines(old, old_range, chunks)? {
+            return Ok(Some(n));
+        }
+        try_count_entries_newlines(new, new_range, chunks)
+    }
+}
+
+fn try_count_entries_newlines(
+    manifest: &Manifest,
+    range: Range<usize>,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+) -> Result<Option<usize>, CoreError> {
+    let mut total = 0usize;
+    for entry in &manifest.entries[range] {
+        match entry {
+            ManifestEntry::Inline { text } => total += count_newlines(text),
+            ManifestEntry::Chunk { hash, size } => {
+                if let Some(bytes) = chunks.get(hash) {
+                    let verified = verify_chunk(manifest.hash_alg, hash, *size, bytes)?;
+                    total += count_newlines(verified);
+                } else {
+                    return Ok(None);
+                }
+            }
+            ManifestEntry::Tree { .. } => {
+                return Err(CoreError::UnsupportedEntryType("tree"));
+            }
+        }
+    }
+    Ok(Some(total))
+}
+
+fn validate_entry_range(
+    side: &'static str,
+    range: &Range<usize>,
+    len: usize,
+) -> Result<(), CoreError> {
+    if range.start > range.end || range.end > len {
+        return Err(CoreError::InvalidDiffPlan(format!(
+            "{} entry range {}..{} out of bounds (len={})",
+            side, range.start, range.end, len
+        )));
+    }
+    Ok(())
+}
+
+fn slice_draft_text<'a>(
+    draft_text: &'a str,
+    byte_range: &Range<u64>,
+) -> Result<&'a str, CoreError> {
+    let start = usize::try_from(byte_range.start).map_err(|_| {
+        CoreError::InvalidDiffPlan(format!("byte offset overflow: {}", byte_range.start))
+    })?;
+    let end = usize::try_from(byte_range.end).map_err(|_| {
+        CoreError::InvalidDiffPlan(format!("byte offset overflow: {}", byte_range.end))
+    })?;
+    if start > end
+        || end > draft_text.len()
+        || !draft_text.is_char_boundary(start)
+        || !draft_text.is_char_boundary(end)
+    {
+        return Err(CoreError::InvalidDiffPlan(format!(
+            "draft byte range {}..{} invalid for draft length {}",
+            start,
+            end,
+            draft_text.len()
+        )));
+    }
+    Ok(&draft_text[start..end])
+}
+
+fn compute_line_byte_offsets(base_offset: u64, slices: &[&str]) -> Vec<u64> {
+    let mut offsets = Vec::with_capacity(slices.len() + 1);
+    let mut acc = base_offset;
+    offsets.push(acc);
+    for s in slices {
+        acc += s.len() as u64;
+        offsets.push(acc);
+    }
+    offsets
+}
+
+fn entry_signature(alg: HashAlg, entry: &ManifestEntry) -> Result<ChunkHash, CoreError> {
     match entry {
         ManifestEntry::Inline { text } => Ok(hash_str(alg, text)),
         ManifestEntry::Chunk { hash, .. } => Ok(hash.clone()),
