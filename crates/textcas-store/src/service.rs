@@ -2,9 +2,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 use textcas_core::{
-    chunk_text, execute_diff, plan_diff, reconstruct_text, required_chunk_hashes,
-    validate_identifier, validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig,
-    CoreError, DiffResult, Manifest, VerifyReport, VersionSummary,
+    chunk_text, execute_diff_against_text, execute_diff_with_options, plan_diff,
+    plan_diff_against_text, reconstruct_text, required_chunk_hashes, validate_identifier,
+    validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig, CoreError, DiffOptions,
+    DiffResult, Manifest, VerifyReport, VersionSummary,
 };
 
 use crate::error::StoreError;
@@ -202,12 +203,12 @@ where
         Ok(GetResult { manifest, text })
     }
 
-    /// Fetch and reconstruct the latest version of `(scope_id, doc_id)`.
-    pub async fn get_latest(
+    /// Fetch the latest version manifest without loading its chunk bodies.
+    pub async fn get_latest_manifest(
         &self,
         scope_id: &str,
         doc_id: &str,
-    ) -> Result<GetResult, StoreError> {
+    ) -> Result<Manifest, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         validate_identifier("doc_id", doc_id)?;
         let manifest = self
@@ -220,6 +221,16 @@ where
             })?;
         manifest.validate_structure()?;
         manifest.validate_identity(scope_id, doc_id, None)?;
+        Ok(manifest)
+    }
+
+    /// Fetch and reconstruct the latest version of `(scope_id, doc_id)`.
+    pub async fn get_latest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<GetResult, StoreError> {
+        let manifest = self.get_latest_manifest(scope_id, doc_id).await?;
         let text = self.reconstruct_for_manifest(scope_id, &manifest).await?;
         Ok(GetResult { manifest, text })
     }
@@ -252,7 +263,8 @@ where
         Ok(summaries)
     }
 
-    /// Compute a two-stage diff between `old_version` and `new_version`.
+    /// Compute a two-stage diff between `old_version` and `new_version` using default
+    /// [`DiffOptions`].
     ///
     /// Unchanged chunks are skipped in Stage 1 and never fetched from [`ChunkStore`].
     pub async fn diff(
@@ -261,6 +273,28 @@ where
         doc_id: &str,
         old_version: u64,
         new_version: u64,
+    ) -> Result<DiffResult, StoreError> {
+        self.diff_with_options(
+            scope_id,
+            doc_id,
+            old_version,
+            new_version,
+            &DiffOptions::default(),
+        )
+        .await
+    }
+
+    /// Compute a two-stage diff between `old_version` and `new_version` with configurable
+    /// [`DiffOptions`] (context line folding and inline word/CJK diff spans).
+    ///
+    /// Unchanged chunks are skipped in Stage 1 and never fetched from [`ChunkStore`].
+    pub async fn diff_with_options(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        old_version: u64,
+        new_version: u64,
+        options: &DiffOptions,
     ) -> Result<DiffResult, StoreError> {
         let old_manifest = self.get_manifest(scope_id, doc_id, old_version).await?;
         let new_manifest = self.get_manifest(scope_id, doc_id, new_version).await?;
@@ -274,7 +308,51 @@ where
                 .await?
         };
 
-        Ok(execute_diff(&old_manifest, &new_manifest, &plan, &chunks)?)
+        Ok(execute_diff_with_options(
+            &old_manifest,
+            &new_manifest,
+            &plan,
+            &chunks,
+            options,
+        )?)
+    }
+
+    /// Compute a two-stage diff between a stored version (or latest when `base_version` is
+    /// `None`) and an unpersisted `draft_text`, without persisting any chunks or versions.
+    ///
+    /// Unchanged chunks are skipped in Stage 1 and never fetched from [`ChunkStore`].
+    pub async fn diff_against_text(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        base_version: Option<u64>,
+        draft_text: &str,
+        options: &DiffOptions,
+    ) -> Result<DiffResult, StoreError> {
+        let base_manifest = match base_version {
+            Some(v) => self.get_manifest(scope_id, doc_id, v).await?,
+            None => self.get_latest_manifest(scope_id, doc_id).await?,
+        };
+
+        let mut chunk_cfg = self.chunk_config;
+        chunk_cfg.hash_alg = base_manifest.hash_alg;
+
+        let plan = plan_diff_against_text(&base_manifest, draft_text, &chunk_cfg)?;
+        let chunks = if plan.required_hashes().is_empty() {
+            HashMap::new()
+        } else {
+            self.chunks
+                .get_chunks(scope_id, plan.required_hashes())
+                .await?
+        };
+
+        Ok(execute_diff_against_text(
+            &base_manifest,
+            draft_text,
+            &plan,
+            &chunks,
+            options,
+        )?)
     }
 
     /// Restore any historical `target_version` by verifying its chunks and appending a NEW

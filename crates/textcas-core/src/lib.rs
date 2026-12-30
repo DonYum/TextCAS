@@ -14,8 +14,9 @@ pub use chunker::{
     chunk_text, ChunkConfig, ChunkPayload, ChunkStrategy, ChunkedDocument, DEFAULT_INLINE_THRESHOLD,
 };
 pub use diff::{
-    execute_diff, format_unified_diff, plan_diff, DiffHunk, DiffLine, DiffLineKind, DiffPlan,
-    DiffPlanStats, DiffResult, DiffStats, PlanSegment,
+    execute_diff, execute_diff_against_text, execute_diff_with_options, format_unified_diff,
+    plan_diff, plan_diff_against_text, DiffHunk, DiffLine, DiffLineKind, DiffOptions, DiffPlan,
+    DiffPlanStats, DiffResult, DiffStats, InlineSpan, InlineSpanKind, PlanSegment,
 };
 pub use error::CoreError;
 pub use hash::{

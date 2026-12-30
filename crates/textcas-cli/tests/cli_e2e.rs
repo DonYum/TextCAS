@@ -229,7 +229,136 @@ fn exercise_cli_workflow(backend: &str, store_path: &str) {
     assert!(out.status.success());
     assert_eq!(String::from_utf8(out.stdout).unwrap(), "# From Stdin\n\nhello\n");
 
-    // 9. Scope isolation via CLI: team-b cannot see team-a's document
+    // 9. Enhanced diff flags (-U / --context, --inline, --json) and diff-draft (--text, --file, stdin, --version)
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "diff",
+        "charter.md",
+        "1",
+        "2",
+        "-U",
+        "0",
+        "--inline",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let inline_diff_text = String::from_utf8(out.stdout).unwrap();
+    assert!(inline_diff_text.contains("[-"));
+    assert!(inline_diff_text.contains("{+"));
+    assert!(inline_diff_text.contains("skipped_chunks=1"));
+
+    // diff-draft via --text against explicit --version 1 (zero persistence, skips unchanged chunk, exact line numbers)
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "diff-draft",
+        "charter.md",
+        "--version",
+        "1",
+        "--text",
+        &v2,
+        "-U",
+        "0",
+        "--inline",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let draft_text_out = String::from_utf8(out.stdout).unwrap();
+    assert!(draft_text_out.contains("+++ team-a/charter.md@draft"));
+    assert!(draft_text_out.contains("@@ -7,1 +7,1 @@"));
+    assert!(draft_text_out.contains("[-"));
+    assert!(draft_text_out.contains("{+"));
+    assert!(draft_text_out.contains("skipped_chunks=1"));
+    assert!(draft_text_out.contains("loaded_chunks=1"));
+
+    // diff-draft via --file and --json against default latest (v3 == v1)
+    let draft_file_dir = TempDir::new().unwrap();
+    let draft_file = draft_file_dir.path().join("draft.md");
+    std::fs::write(&draft_file, &v2).unwrap();
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "diff-draft",
+        "charter.md",
+        "--file",
+        draft_file.to_str().unwrap(),
+        "--context",
+        "0",
+        "--inline",
+    ]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let jdd: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(jdd["old_version"], 3);
+    assert_eq!(jdd["new_version"], Value::Null);
+    assert_eq!(jdd["new_label"], "draft");
+    assert_eq!(jdd["stats"]["skipped_chunks"], 1);
+    assert_eq!(jdd["stats"]["loaded_chunks"], 1);
+    assert_eq!(jdd["hunks"][0]["old_start_line"], 7);
+    assert_eq!(jdd["hunks"][0]["new_start_line"], 7);
+    assert!(!jdd["hunks"][0]["lines"][0]["inline_spans"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // diff-draft via stdin pipe (identical to latest v3 -> 0 loaded chunks)
+    let mut child = Command::new(bin())
+        .args([
+            "--backend",
+            backend,
+            "--store",
+            store_path,
+            "--scope",
+            "team-a",
+            "--json",
+            "diff-draft",
+            "charter.md",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(v1.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let jdd_same: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(jdd_same["stats"]["is_identical"], true);
+    assert_eq!(jdd_same["stats"]["skipped_chunks"], 2);
+    assert_eq!(jdd_same["stats"]["loaded_chunks"], 0);
+
+    // Confirm diff-draft did NOT persist any new version (still 3 versions)
+    let out = run_cli(&[
+        "--backend",
+        backend,
+        "--store",
+        store_path,
+        "--scope",
+        "team-a",
+        "--json",
+        "list",
+        "charter.md",
+    ]);
+    assert!(out.status.success());
+    let list_after_draft: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(list_after_draft.as_array().unwrap().len(), 3);
+
+    // 10. Scope isolation via CLI: team-b cannot see team-a's document
     let out = run_cli(&[
         "--backend",
         backend,

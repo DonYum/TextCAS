@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use textcas_core::{
-    format_unified_diff, ChunkConfig, ChunkStrategy, HashAlg, DEFAULT_INLINE_THRESHOLD,
+    format_unified_diff, ChunkConfig, ChunkStrategy, DiffOptions, HashAlg, DEFAULT_INLINE_THRESHOLD,
 };
 use textcas_store::{
     ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore, StoreError, TextCas,
@@ -122,6 +122,32 @@ enum Command {
         doc_id: String,
         old_version: u64,
         new_version: u64,
+        /// Number of unchanged context lines to keep around changes within changed spans
+        #[arg(short = 'U', long = "context")]
+        context: Option<usize>,
+        /// Compute and render inline word/CJK-level diff highlights
+        #[arg(long)]
+        inline: bool,
+    },
+    /// Preview two-stage diff between a stored version (defaults to latest) and unpersisted draft text
+    DiffDraft {
+        /// Document identifier within the scope
+        doc_id: String,
+        /// Base version to compare against (omit for latest)
+        #[arg(long)]
+        version: Option<u64>,
+        /// Path to a UTF-8 draft input file
+        #[arg(long, conflicts_with = "text")]
+        file: Option<PathBuf>,
+        /// Inline UTF-8 draft text content
+        #[arg(long, conflicts_with = "file")]
+        text: Option<String>,
+        /// Number of unchanged context lines to keep around changes within changed spans
+        #[arg(short = 'U', long = "context")]
+        context: Option<usize>,
+        /// Compute and render inline word/CJK-level diff highlights
+        #[arg(long)]
+        inline: bool,
     },
     /// Restore a historical version by appending a new immutable version
     Restore {
@@ -368,9 +394,42 @@ where
             doc_id,
             old_version,
             new_version,
+            context,
+            inline,
         } => {
+            let opts = DiffOptions {
+                context_lines: *context,
+                inline_diff: *inline,
+            };
             let diff = cas
-                .diff(&cli.scope, doc_id, *old_version, *new_version)
+                .diff_with_options(&cli.scope, doc_id, *old_version, *new_version, &opts)
+                .await?;
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&diff)
+                        .map_err(|e| CliError::Message(e.to_string()))?
+                );
+            } else {
+                print!("{}", format_unified_diff(&diff));
+            }
+        }
+        Command::DiffDraft {
+            doc_id,
+            version,
+            file,
+            text,
+            context,
+            inline,
+        } => {
+            let input = read_input_text(file.as_ref(), text.as_ref()).map_err(CliError::Message)?;
+            let opts = DiffOptions {
+                context_lines: *context,
+                inline_diff: *inline,
+            };
+            let diff = cas
+                .diff_against_text(&cli.scope, doc_id, *version, &input, &opts)
                 .await?;
 
             if cli.json {

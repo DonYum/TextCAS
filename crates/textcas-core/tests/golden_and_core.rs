@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use textcas_core::{
-    chunk_text, execute_diff, format_unified_diff, hash_str, plan_diff, reconstruct_text,
+    chunk_text, execute_diff, execute_diff_against_text, execute_diff_with_options,
+    format_unified_diff, hash_str, plan_diff, plan_diff_against_text, reconstruct_text,
     required_chunk_hashes, validate_rfc3339_timestamp, verify_manifest_integrity, ChunkConfig,
-    ChunkHash, ChunkStrategy, CoreError, DiffLineKind, HashAlg, Manifest, ManifestEntry,
-    SCHEMA_VERSION,
+    ChunkHash, ChunkStrategy, CoreError, DiffLineKind, DiffOptions, HashAlg, InlineSpanKind,
+    Manifest, ManifestEntry, SCHEMA_VERSION,
 };
 
 #[derive(Debug, Deserialize)]
@@ -18,6 +19,33 @@ struct GoldenFile {
     diff_vectors: Vec<DiffVector>,
     reserved_tree_vector: ReservedTreeVector,
     invalid_vectors: Vec<InvalidVector>,
+    #[serde(default)]
+    enhanced_diff_vectors: Vec<EnhancedDiffVector>,
+    #[serde(default)]
+    draft_diff_vectors: Vec<DraftDiffVector>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EnhancedDiffVector {
+    name: String,
+    old_manifest: Manifest,
+    new_manifest: Manifest,
+    options: DiffOptions,
+    expected_hunk_headers: Vec<String>,
+    expected_unified_substrings: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftDiffVector {
+    name: String,
+    base_manifest: Manifest,
+    draft_text: String,
+    expected_required_hashes: Vec<String>,
+    expected_skipped_chunks: usize,
+    changed_chunks_only: HashMap<String, String>,
+    expected_old_start_line: usize,
+    expected_new_start_line: usize,
+    expected_unified_substrings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -421,4 +449,357 @@ fn interop_vectors_match_writer_and_policy_independent_reader() {
             assert_eq!(chunks[&c.hash], c.bytes);
         }
     }
+}
+
+fn make_manifest(
+    version: u64,
+    text: &str,
+    cfg: &ChunkConfig,
+) -> (Manifest, HashMap<ChunkHash, Vec<u8>>) {
+    let chunked = chunk_text(text, cfg);
+    let manifest = Manifest {
+        schema: SCHEMA_VERSION,
+        hash_alg: cfg.hash_alg,
+        scope_id: "scope-diff".to_string(),
+        doc_id: "doc-diff.md".to_string(),
+        version,
+        parent_version: if version > 1 { Some(version - 1) } else { None },
+        restored_from: None,
+        created_at: "2026-12-30T10:00:00Z".to_string(),
+        author: Some("tester".to_string()),
+        message: None,
+        total_bytes: chunked.total_bytes,
+        content_hash: chunked.content_hash,
+        entries: chunked.entries,
+    };
+    let map = chunked
+        .chunks
+        .into_iter()
+        .map(|c| (c.hash, c.bytes))
+        .collect();
+    (manifest, map)
+}
+
+#[test]
+fn golden_enhanced_diff_and_draft_diff_vectors() {
+    let golden = load_golden_vectors();
+    assert!(!golden.enhanced_diff_vectors.is_empty());
+    assert!(!golden.draft_diff_vectors.is_empty());
+
+    let cfg = ChunkConfig {
+        inline_threshold: golden.default_inline_threshold,
+        strategy: ChunkStrategy::MarkdownSemantic,
+        hash_alg: HashAlg::Sha256,
+    };
+
+    for vec in &golden.enhanced_diff_vectors {
+        let plan = plan_diff(&vec.old_manifest, &vec.new_manifest)
+            .unwrap_or_else(|e| panic!("enhanced vector '{}' plan failed: {}", vec.name, e));
+        let result = execute_diff_with_options(
+            &vec.old_manifest,
+            &vec.new_manifest,
+            &plan,
+            &HashMap::new(),
+            &vec.options,
+        )
+        .unwrap_or_else(|e| panic!("enhanced vector '{}' execute failed: {}", vec.name, e));
+
+        assert_eq!(result.new_version, Some(vec.new_manifest.version));
+        assert_eq!(result.new_label, None);
+        assert_eq!(result.hunks.len(), vec.expected_hunk_headers.len());
+
+        // Verify every inline span partitions the line cleanly at valid UTF-8 boundaries.
+        for hunk in &result.hunks {
+            for line in &hunk.lines {
+                if !line.inline_spans.is_empty() {
+                    let mut reconstructed = String::new();
+                    let mut prev_end = 0usize;
+                    for span in &line.inline_spans {
+                        assert_eq!(span.byte_range.start, prev_end);
+                        assert!(span.byte_range.start < span.byte_range.end);
+                        assert!(line.text.is_char_boundary(span.byte_range.start));
+                        assert!(line.text.is_char_boundary(span.byte_range.end));
+                        reconstructed.push_str(&line.text[span.byte_range.clone()]);
+                        prev_end = span.byte_range.end;
+                    }
+                    assert_eq!(reconstructed, line.text);
+                }
+            }
+        }
+
+        let unified = format_unified_diff(&result);
+        for header in &vec.expected_hunk_headers {
+            assert!(
+                unified.contains(header),
+                "vector '{}' missing header '{}' in:\n{}",
+                vec.name,
+                header,
+                unified
+            );
+        }
+        for needle in &vec.expected_unified_substrings {
+            assert!(
+                unified.contains(needle),
+                "vector '{}' missing '{}' in:\n{}",
+                vec.name,
+                needle,
+                unified
+            );
+        }
+    }
+
+    for vec in &golden.draft_diff_vectors {
+        let plan = plan_diff_against_text(&vec.base_manifest, &vec.draft_text, &cfg)
+            .unwrap_or_else(|e| panic!("draft vector '{}' plan failed: {}", vec.name, e));
+
+        let actual_required: Vec<String> = plan
+            .required_hashes()
+            .iter()
+            .map(|h| h.as_str().to_string())
+            .collect();
+        assert_eq!(
+            actual_required, vec.expected_required_hashes,
+            "draft vector '{}' required hashes mismatch",
+            vec.name
+        );
+        assert_eq!(
+            plan.stats.skipped_chunks, vec.expected_skipped_chunks,
+            "draft vector '{}' skipped_chunks mismatch",
+            vec.name
+        );
+
+        let changed_only = to_chunk_map(&vec.changed_chunks_only);
+        let opts = DiffOptions {
+            context_lines: Some(0),
+            inline_diff: true,
+        };
+        let result = execute_diff_against_text(
+            &vec.base_manifest,
+            &vec.draft_text,
+            &plan,
+            &changed_only,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("draft vector '{}' execute failed: {}", vec.name, e));
+
+        assert_eq!(result.new_version, None);
+        assert_eq!(result.new_label.as_deref(), Some("draft"));
+        assert_eq!(result.stats.skipped_chunks, vec.expected_skipped_chunks);
+        assert_eq!(result.stats.loaded_chunks, vec.expected_required_hashes.len());
+        assert_eq!(result.hunks.len(), 1);
+        assert_eq!(result.hunks[0].old_start_line, Some(vec.expected_old_start_line));
+        assert_eq!(result.hunks[0].new_start_line, Some(vec.expected_new_start_line));
+
+        let unified = format_unified_diff(&result);
+        for needle in &vec.expected_unified_substrings {
+            assert!(
+                unified.contains(needle),
+                "draft vector '{}' missing '{}' in:\n{}",
+                vec.name,
+                needle,
+                unified
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_cjk_english_inline_diff_and_no_trailing_newline_cases() {
+    let cfg = ChunkConfig::default();
+
+    // Case 1: Only trailing newline removed ("hello world\n" -> "hello world")
+    let (m1, c1) = make_manifest(1, "hello world\n", &cfg);
+    let (m2, c2) = make_manifest(2, "hello world", &cfg);
+    let mut all_chunks = c1;
+    all_chunks.extend(c2);
+    let plan = plan_diff(&m1, &m2).unwrap();
+    let res = execute_diff_with_options(
+        &m1,
+        &m2,
+        &plan,
+        &all_chunks,
+        &DiffOptions {
+            context_lines: Some(3),
+            inline_diff: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.hunks.len(), 1);
+    assert_eq!(res.hunks[0].old_start_line, Some(1));
+    assert_eq!(res.hunks[0].old_line_count, 1);
+    assert_eq!(res.hunks[0].new_start_line, Some(1));
+    assert_eq!(res.hunks[0].new_line_count, 1);
+    assert_eq!(
+        res.hunks[0].lines[0].inline_spans,
+        vec![
+            textcas_core::InlineSpan {
+                kind: InlineSpanKind::Equal,
+                byte_range: 0..11,
+            },
+            textcas_core::InlineSpan {
+                kind: InlineSpanKind::Delete,
+                byte_range: 11..12,
+            },
+        ]
+    );
+    assert_eq!(
+        res.hunks[0].lines[1].inline_spans,
+        vec![textcas_core::InlineSpan {
+            kind: InlineSpanKind::Equal,
+            byte_range: 0..11,
+        }]
+    );
+    let unified = format_unified_diff(&res);
+    assert!(unified.contains("@@ -1,1 +1,1 @@"));
+    assert!(unified.contains("\\ No newline at end of file"));
+
+    // Case 2: Mixed Chinese + English paragraph modification
+    let old_p = "TextCAS 核心引擎支持 Markdown 语义切分与 two-stage diff，兼容 rustc 1.75。";
+    let new_p = "TextCAS 纯核引擎支持 Markdown 段落切分与 two-stage diff，兼容 rustc 1.75+。";
+    let (mp1, _) = make_manifest(1, old_p, &cfg);
+    let plan_draft = plan_diff_against_text(&mp1, new_p, &cfg).unwrap();
+    let res_draft = execute_diff_against_text(
+        &mp1,
+        new_p,
+        &plan_draft,
+        &HashMap::new(),
+        &DiffOptions {
+            context_lines: None,
+            inline_diff: true,
+        },
+    )
+    .unwrap();
+    let del_line = &res_draft.hunks[0].lines[0];
+    let ins_line = &res_draft.hunks[0].lines[1];
+    let del_changed: Vec<&str> = del_line
+        .inline_spans
+        .iter()
+        .filter(|s| s.kind == InlineSpanKind::Delete)
+        .map(|s| &del_line.text[s.byte_range.clone()])
+        .collect();
+    let ins_changed: Vec<&str> = ins_line
+        .inline_spans
+        .iter()
+        .filter(|s| s.kind == InlineSpanKind::Insert)
+        .map(|s| &ins_line.text[s.byte_range.clone()])
+        .collect();
+    assert_eq!(del_changed, vec!["心", "语义"]);
+    assert_eq!(ins_changed, vec!["纯", "段落", "+"]);
+}
+
+#[test]
+fn cross_chunk_modifications_context_folding_and_line_number_fallback() {
+    let cfg = ChunkConfig::default();
+
+    // Build a 3-chunk document: chunk0 (unchanged), chunk1 (multi-line code block with 2 distant edits),
+    // chunk2 (modified paragraph without trailing newline).
+    let unchanged_p = "第一段保持完全不变的长文本，用于验证版本间对比时前部未变块零加载与草稿对比行号精确。".repeat(6);
+    let mut code_v1 = String::from("```rust\n");
+    let mut code_v2 = String::from("```rust\n");
+    for i in 1..=14 {
+        if i == 2 {
+            code_v1.push_str("let mode_v1 = \"legacy\"; // line 2 old\n");
+            code_v2.push_str("let mode_v2 = \"enhanced\"; // line 2 new\n");
+        } else if i == 13 {
+            code_v1.push_str("let retries = 3; // line 13 old\n");
+            code_v2.push_str("let retries = 5; // line 13 new\n");
+        } else {
+            let line = format!("let stable_{:02} = {}; // unchanged context line\n", i, i);
+            code_v1.push_str(&line);
+            code_v2.push_str(&line);
+        }
+    }
+    code_v1.push_str("```\n\n");
+    code_v2.push_str("```\n\n");
+
+    let tail_v1 = format!("尾部段落：{}alpha", "跨块修改验证内容。".repeat(12));
+    let tail_v2 = format!("尾部段落：{}beta", "跨块修改验证内容。".repeat(12));
+
+    let doc_v1 = format!("# 标题\n\n{}\n\n{}{}", unchanged_p, code_v1, tail_v1);
+    let doc_v2 = format!("# 标题\n\n{}\n\n{}{}", unchanged_p, code_v2, tail_v2);
+
+    let (m1, c1) = make_manifest(1, &doc_v1, &cfg);
+    let (m2, c2) = make_manifest(2, &doc_v2, &cfg);
+
+    // 1. Version-to-version diff skipping chunk0:
+    // Only required hashes are loaded -> chunk0 is NOT in `only_required`.
+    let plan_v = plan_diff(&m1, &m2).unwrap();
+    assert_eq!(plan_v.stats.skipped_chunks, 1);
+    assert_eq!(plan_v.required_hashes.len(), 4); // 2 old + 2 new across the 2 modified chunks
+
+    let mut only_required = HashMap::new();
+    for h in plan_v.required_hashes() {
+        if let Some(b) = c1.get(h).or_else(|| c2.get(h)) {
+            only_required.insert(h.clone(), b.clone());
+        }
+    }
+
+    let opts = DiffOptions {
+        context_lines: Some(1),
+        inline_diff: true,
+    };
+    let res_v = execute_diff_with_options(&m1, &m2, &plan_v, &only_required, &opts).unwrap();
+    // 2 folded hunks inside code block + 1 hunk for tail paragraph = 3 hunks!
+    assert_eq!(res_v.hunks.len(), 3);
+    assert_eq!(res_v.stats.skipped_chunks, 1);
+    assert_eq!(res_v.stats.loaded_chunks, 4);
+    assert_eq!(res_v.stats.added_lines, 3);
+    assert_eq!(res_v.stats.deleted_lines, 3);
+    // Because chunk0 was skipped and not in `only_required`, start lines fall back to None.
+    assert_eq!(res_v.hunks[0].old_start_line, None);
+    assert_eq!(res_v.hunks[0].new_start_line, None);
+    assert_eq!(res_v.hunks[0].old_line_count, 3);
+    assert_eq!(res_v.hunks[1].old_line_count, 3);
+    // Adjacent changed chunks (code_v1 + tail_v1) form one Changed span, so -U 1 includes
+    // the 1 preceding blank context line (line 21) alongside tail_v1 (line 22).
+    assert_eq!(res_v.hunks[2].old_line_count, 2);
+    let unified_v = format_unified_diff(&res_v);
+    assert!(unified_v.contains("@@ bytes -"));
+    assert!(unified_v.contains("\\ No newline at end of file"));
+
+    // 2. Draft diff (m1 vs doc_v2):
+    // Still skips chunk0 (ZERO load of chunk0!) and requests ONLY the 2 old changed chunks,
+    // yet computes exact document line numbers for ALL 3 hunks!
+    let plan_d = plan_diff_against_text(&m1, &doc_v2, &cfg).unwrap();
+    assert_eq!(plan_d.stats.skipped_chunks, 1);
+    assert_eq!(plan_d.required_hashes.len(), 2); // ONLY old changed chunks!
+
+    let mut draft_chunks = HashMap::new();
+    for h in plan_d.required_hashes() {
+        draft_chunks.insert(h.clone(), c1.get(h).unwrap().clone());
+    }
+    let res_d = execute_diff_against_text(&m1, &doc_v2, &plan_d, &draft_chunks, &opts).unwrap();
+    assert_eq!(res_d.hunks.len(), 3);
+    assert_eq!(res_d.stats.skipped_chunks, 1);
+    assert_eq!(res_d.stats.loaded_chunks, 2);
+    // Line 1: # 标题, 2: blank, 3: unchanged_p, 4: blank, 5: ```rust, 6: stable_01, 7: mode_v1 (changed)
+    // With -U 1: hunk 0 covers lines 6..=8 -> @@ -6,3 +6,3 @@
+    assert_eq!(res_d.hunks[0].old_start_line, Some(6));
+    assert_eq!(res_d.hunks[0].old_line_count, 3);
+    assert_eq!(res_d.hunks[0].new_start_line, Some(6));
+    assert_eq!(res_d.hunks[0].new_line_count, 3);
+    // Line 18 is retries (line 13 of code): -U 1 covers 17..=19 -> @@ -17,3 +17,3 @@
+    assert_eq!(res_d.hunks[1].old_start_line, Some(17));
+    assert_eq!(res_d.hunks[1].old_line_count, 3);
+    // Line 20: ```, 21: blank (context line), 22: tail_v1 (no trailing newline) -> @@ -21,2 +21,2 @@
+    assert_eq!(res_d.hunks[2].old_start_line, Some(21));
+    assert_eq!(res_d.hunks[2].old_line_count, 2);
+
+    let unified_d = format_unified_diff(&res_d);
+    assert!(unified_d.contains("@@ -6,3 +6,3 @@"));
+    assert!(unified_d.contains("@@ -17,3 +17,3 @@"));
+    assert!(unified_d.contains("@@ -21,2 +21,2 @@"));
+    assert!(unified_d.contains("[-alpha-]"));
+    assert!(unified_d.contains("{+beta+}"));
+
+    // 3. Identical draft fast-path: ZERO chunks loaded, is_identical=true.
+    let plan_same = plan_diff_against_text(&m1, &doc_v1, &cfg).unwrap();
+    assert!(plan_same.stats.is_identical);
+    assert!(plan_same.required_hashes.is_empty());
+    assert_eq!(plan_same.stats.skipped_chunks, 3);
+    let res_same =
+        execute_diff_against_text(&m1, &doc_v1, &plan_same, &HashMap::new(), &opts).unwrap();
+    assert!(res_same.stats.is_identical);
+    assert_eq!(res_same.stats.loaded_chunks, 0);
+    assert_eq!(res_same.stats.skipped_chunks, 3);
 }

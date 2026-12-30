@@ -69,4 +69,7 @@ pub enum CoreError {
         old: crate::hash::HashAlg,
         new: crate::hash::HashAlg,
     },
+
+    #[error("invalid diff plan: {0}")]
+    InvalidDiffPlan(String),
 }
