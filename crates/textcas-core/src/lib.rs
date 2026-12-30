@@ -26,3 +26,5 @@ pub use manifest::{Manifest, ManifestEntry, VersionSummary, SCHEMA_VERSION};
 pub use reconstruct::{
     reconstruct_text, required_chunk_hashes, verify_chunk, verify_manifest_integrity, VerifyReport,
 };
+
+pub mod tree;

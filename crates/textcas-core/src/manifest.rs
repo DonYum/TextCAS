@@ -14,7 +14,7 @@ pub enum ManifestEntry {
     Inline { text: String },
     /// Reference to an immutable content-addressed leaf chunk in `(scope_id, hash)`.
     Chunk { hash: ChunkHash, size: u64 },
-    /// Reserved for recursive sub-manifest chunk trees in post-v0.1 releases.
+    /// Reference to a canonical JSON node. Size measures expanded UTF-8 bytes.
     Tree {
         hash: ChunkHash,
         size: u64,
@@ -106,7 +106,7 @@ impl Manifest {
         }
         validate_rfc3339_timestamp(&self.created_at)?;
 
-        let computed_bytes: u64 = self.entries.iter().map(ManifestEntry::byte_len).sum();
+        let computed_bytes = crate::tree::checked_size(&self.entries)?;
         if computed_bytes != self.total_bytes {
             return Err(CoreError::TotalBytesMismatch {
                 expected: self.total_bytes,
@@ -163,7 +163,7 @@ impl Manifest {
         let chunk_count = self
             .entries
             .iter()
-            .filter(|e| matches!(e, ManifestEntry::Chunk { .. }))
+            .filter(|e| !matches!(e, ManifestEntry::Inline { .. }))
             .count();
         VersionSummary {
             scope_id: self.scope_id.clone(),

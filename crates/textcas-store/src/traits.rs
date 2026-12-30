@@ -30,7 +30,9 @@ impl ChunkKey {
 /// Using a deterministic ascending write order prevents cross-document AB-BA unique-key
 /// deadlocks on `(scope_id, hash)` in relational backends while keeping manifest entry order
 /// untouched.
-pub fn normalize_chunks_for_write(chunks: &[ChunkPayload]) -> Result<Vec<ChunkPayload>, StoreError> {
+pub fn normalize_chunks_for_write(
+    chunks: &[ChunkPayload],
+) -> Result<Vec<ChunkPayload>, StoreError> {
     let mut unique: BTreeMap<ChunkHash, Vec<u8>> = BTreeMap::new();
     for chunk in chunks {
         let _ = verify_chunk(
@@ -123,6 +125,27 @@ pub struct ScopeStats {
 /// Every operation requires `scope_id` so no backend exposes bare-hash global lookups.
 #[async_trait]
 pub trait ChunkStore: Send + Sync {
+    /// Encoding requested by a decorator for a colocated atomic writer.
+    fn compress_writes(&self) -> bool {
+        false
+    }
+
+    /// Backends can opt into encoded storage without changing the plaintext
+    /// contract of put_chunks or accepting unverified encoded payloads.
+    async fn put_with_encoding(
+        &self,
+        scope: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize, StoreError> {
+        if compress {
+            return Err(StoreError::Internal(
+                "backend does not support compressed writes".into(),
+            ));
+        }
+        self.put_chunks(scope, chunks).await
+    }
+
     /// Idempotently store chunks under `scope_id`. Implementations MUST deduplicate and write
     /// chunks in ascending `hash` order after verifying every input chunk. Returns the count of
     /// newly inserted chunks.
@@ -151,6 +174,20 @@ pub trait ChunkStore: Send + Sync {
 #[cfg(feature = "postgres")]
 #[async_trait]
 pub trait AtomicWriter: Send + Sync {
+    async fn save_with_encoding(
+        &self,
+        draft: ManifestDraft,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<crate::SaveResult, StoreError> {
+        if compress {
+            return Err(StoreError::Internal(
+                "atomic writer does not support compression".into(),
+            ));
+        }
+        self.save(draft, chunks).await
+    }
+
     async fn save(
         &self,
         draft: ManifestDraft,

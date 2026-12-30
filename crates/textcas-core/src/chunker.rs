@@ -23,6 +23,9 @@ pub enum ChunkStrategy {
 pub struct ChunkConfig {
     /// Segments strictly shorter than this byte count are stored `inline`.
     pub inline_threshold: usize,
+    /// Opt into FastCDC trees for oversized segments. Values below four
+    /// are raised to four so any UTF-8 scalar fits in one leaf.
+    pub max_chunk_bytes: Option<usize>,
     pub strategy: ChunkStrategy,
     pub hash_alg: HashAlg,
 }
@@ -31,6 +34,7 @@ impl Default for ChunkConfig {
     fn default() -> Self {
         Self {
             inline_threshold: DEFAULT_INLINE_THRESHOLD,
+            max_chunk_bytes: None,
             strategy: ChunkStrategy::MarkdownSemantic,
             hash_alg: HashAlg::Sha256,
         }
@@ -85,7 +89,18 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
             continue;
         }
         let segment = &text[start..end];
-        if segment.len() < config.inline_threshold {
+        if let Some(limit) = config
+            .max_chunk_bytes
+            .map(|n| n.max(4))
+            .filter(|&n| segment.len() > n)
+        {
+            entries.push(crate::tree::build(
+                segment,
+                limit,
+                config.hash_alg,
+                &mut unique_chunks,
+            ));
+        } else if segment.len() < config.inline_threshold {
             entries.push(ManifestEntry::Inline {
                 text: segment.to_string(),
             });
@@ -99,24 +114,6 @@ pub fn chunk_text(text: &str, config: &ChunkConfig) -> ChunkedDocument {
             entries.push(ManifestEntry::Chunk { hash, size });
         }
         start = end;
-    }
-
-    // Defensive tail flush (cannot be reached if `text.len()` was visited, guarantees losslessness).
-    if start < text.len() {
-        let segment = &text[start..];
-        if segment.len() < config.inline_threshold {
-            entries.push(ManifestEntry::Inline {
-                text: segment.to_string(),
-            });
-        } else {
-            let bytes = segment.as_bytes();
-            let hash = hash_bytes(config.hash_alg, bytes);
-            let size = bytes.len() as u64;
-            unique_chunks
-                .entry(hash.clone())
-                .or_insert_with(|| bytes.to_vec());
-            entries.push(ManifestEntry::Chunk { hash, size });
-        }
     }
 
     let chunks = unique_chunks

@@ -234,6 +234,14 @@ impl ChunkStore for SqliteStore {
         scope_id: &str,
         chunks: &[ChunkPayload],
     ) -> Result<usize, StoreError> {
+        self.put_with_encoding(scope_id, chunks, false).await
+    }
+    async fn put_with_encoding(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         let conn = Arc::clone(&self.conn);
         let scope = scope_id.to_string();
@@ -268,12 +276,13 @@ impl ChunkStore for SqliteStore {
                         .map_err(map_sqlite_tx_err)?;
                     for chunk in &payloads {
                         let expected_size = chunk.bytes.len() as u64;
+                        let physical = crate::codec::encode(&chunk.bytes, compress)?;
                         let changed = insert_stmt
                             .execute(params![
                                 &scope,
                                 chunk.hash.as_str(),
-                                expected_size as i64,
-                                &chunk.bytes,
+                                physical.len() as i64,
+                                &physical,
                                 &now,
                             ])
                             .map_err(map_sqlite_tx_err)?;
@@ -284,11 +293,11 @@ impl ChunkStore for SqliteStore {
                                     Ok((row.get(0)?, row.get(1)?))
                                 })
                                 .map_err(map_sqlite_tx_err)?;
-                            if stored_size < 0 || (stored_size as u64) != expected_size {
+                            if stored_size < 0 || stored_size as usize != stored_data.len() {
                                 return Err(TxAttemptError::Fatal(StoreError::from(
                                     CoreError::SizeMismatch {
                                         hash: chunk.hash.clone(),
-                                        expected: expected_size,
+                                        expected: stored_data.len() as u64,
                                         actual: stored_size.max(0) as u64,
                                     },
                                 )));
@@ -297,7 +306,7 @@ impl ChunkStore for SqliteStore {
                                 HashAlg::Sha256,
                                 &chunk.hash,
                                 expected_size,
-                                &stored_data,
+                                &crate::codec::decode(&chunk.hash, stored_data)?,
                             )?;
                         } else {
                             inserted += changed;
@@ -360,7 +369,8 @@ impl ChunkStore for SqliteStore {
                     for row in rows {
                         let (h, data) = row.map_err(map_sqlite_tx_err)?;
                         let parsed = ChunkHash::parse(h)?;
-                        out.insert(parsed, data);
+                        let decoded = crate::codec::decode(&parsed, data)?;
+                        out.insert(parsed, decoded);
                     }
                 }
 

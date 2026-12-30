@@ -14,6 +14,8 @@ use textcas_store::{
 };
 use tokio::sync::Barrier;
 
+type ManifestMutation = (&'static str, Box<dyn Fn(&mut serde_json::Value)>);
+
 fn sample_v1() -> String {
     let p1 = "第一段长文本用于验证内容寻址分块、跨版本块复用与两阶段跳过机制。".repeat(12);
     let p2 = "第二段长文本将在第二个版本中被局部修改，从而验证只加载变动块。".repeat(12);
@@ -1026,7 +1028,7 @@ async fn fs_rejects_corrupted_chunk_reuse_and_manifest_tampering() {
     }
 
     // 3. Manifest key mismatch & invalid linear metadata rejected on verify/get/list/restore.
-    let mutations: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 6] = [
+    let mutations: [ManifestMutation; 6] = [
         ("version_mismatch", Box::new(|v| v["version"] = serde_json::json!(3))),
         ("scope_mismatch", Box::new(|v| v["scope_id"] = serde_json::json!("other-scope"))),
         ("doc_mismatch", Box::new(|v| v["doc_id"] = serde_json::json!("other-doc"))),
@@ -1140,7 +1142,7 @@ async fn sqlite_rejects_corrupted_chunk_reuse_and_manifest_tampering() {
     }
 
     // 3. Manifest key mismatch & invalid linear metadata rejected on verify/get/list/restore.
-    let mutations: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 6] = [
+    let mutations: [ManifestMutation; 6] = [
         ("version_mismatch", Box::new(|v| v["version"] = serde_json::json!(3))),
         ("scope_mismatch", Box::new(|v| v["scope_id"] = serde_json::json!("other-scope"))),
         ("doc_mismatch", Box::new(|v| v["doc_id"] = serde_json::json!("other-doc"))),
@@ -1288,7 +1290,7 @@ async fn sqlite_independent_connections_handle_cold_start_occ_dedup_and_reverse_
         let b = Arc::clone(&create_barrier);
         create_handles.push(tokio::spawn(async move {
             b.wait().await;
-            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(path))
                 .await
                 .unwrap()
                 .expect("cold-start SqliteStore::open must not fail with database is locked");
@@ -1810,4 +1812,146 @@ async fn concurrent_dedup_return_path_rejects_corrupted_and_missing_chunks() {
         .await
         .expect_err("concurrent dedup path must reject missing chunk");
     assert!(matches!(err, StoreError::Core(CoreError::MissingChunk { .. })));
+}
+
+#[tokio::test]
+async fn changed_path_only_including_draft() {
+    let cfg = textcas_core::ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        strategy: textcas_core::ChunkStrategy::BlankLineParagraph,
+        ..Default::default()
+    };
+    use std::fmt::Write;
+    let mut before = String::new();
+    let padding = "x".repeat(1020);
+    for n in 0..160 {
+        write!(before, "{n:04}{padding}").unwrap();
+    }
+    let mut after = before.clone();
+    after.replace_range(100..101, "y");
+    let store = InMemoryStore::new();
+    let counter = CountingChunkStore::new(store.clone());
+    let cas = TextCas::new(store, counter.clone()).with_chunk_config(cfg);
+    let old = cas
+        .save_version("tree", "doc", &before, SaveOptions::default())
+        .await
+        .unwrap()
+        .manifest;
+    let new = cas
+        .save_version("tree", "doc", &after, SaveOptions::default())
+        .await
+        .unwrap()
+        .manifest;
+    let all = |s: &str| {
+        textcas_core::chunk_text(s, &cfg)
+            .chunks
+            .into_iter()
+            .map(|c| c.hash)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let a = all(&before);
+    let b = all(&after);
+    assert!(a.intersection(&b).count() > 100);
+    let expected: Vec<_> = a.symmetric_difference(&b).cloned().collect();
+    assert_eq!(expected.len(), 6);
+    counter.reset();
+    assert!(
+        cas.diff("tree", "doc", 1, 1)
+            .await
+            .unwrap()
+            .stats
+            .is_identical
+    );
+    assert_eq!(counter.calls(), 0);
+    let diff = cas.diff("tree", "doc", 1, 2).await.unwrap();
+    assert_eq!(counter.calls(), 3);
+    let mut reads = counter.fetched_hashes();
+    reads.sort();
+    assert_eq!(reads, expected);
+    assert_eq!(diff.hunks[0].old_entry_range, 0..1);
+    assert_eq!(diff.hunks[0].old_byte_range, 0..1024);
+    let plan = textcas_core::plan_diff(&old, &new).unwrap();
+    let partial = counter
+        .get_chunks("tree", plan.required_hashes())
+        .await
+        .unwrap();
+    assert!(matches!(
+        textcas_core::execute_diff(&old, &new, &plan, &partial),
+        Err(CoreError::MissingChunk { .. })
+    ));
+    counter.reset();
+    let draft = cas
+        .diff_against_text("tree", "doc", Some(1), &after, &DiffOptions::default())
+        .await
+        .unwrap();
+    let mut reads = counter.fetched_hashes();
+    reads.sort();
+    assert_eq!(reads, a.difference(&b).cloned().collect::<Vec<_>>());
+    // The draft already supplies the rest of this single logical line.
+    assert_eq!(draft.hunks[0].new_byte_range, 0..after.len() as u64);
+    assert_eq!(counter.put_calls(), 0);
+    assert_eq!(cas.get_latest("tree", "doc").await.unwrap().text, after);
+    cas.restore("tree", "doc", 1, SaveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(cas.get_latest("tree", "doc").await.unwrap().text, before);
+}
+
+#[cfg(feature = "zstd")]
+async fn mixed_codec<S: ManifestStore + ChunkStore + Clone + 'static>(store: S) {
+    use textcas_store::CompressedChunkStore;
+    let cfg = textcas_core::ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        ..Default::default()
+    };
+    let compressed = CompressedChunkStore::new(store.clone());
+    let cas = TextCas::new(store.clone(), compressed.clone()).with_chunk_config(cfg);
+    let raw =
+        TextCas::new(store.clone(), compressed.with_compression(false)).with_chunk_config(cfg);
+    let a = "中文🙂abc".repeat(17000);
+    let b = format!("edited\n\n{a}\n\n{}", "z".repeat(1900));
+    cas.save_version("mix", "doc", &a, SaveOptions::default())
+        .await
+        .unwrap();
+    let unique: usize = textcas_core::chunk_text(&a, &cfg)
+        .chunks
+        .iter()
+        .map(|c| c.bytes.len())
+        .sum();
+    assert!(store.chunk_stats("mix").await.unwrap().stored_bytes < unique as u64);
+    assert_eq!(raw.get_latest("mix", "doc").await.unwrap().text, a);
+    raw.save_version("mix", "doc", &b, SaveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(cas.get_latest("mix", "doc").await.unwrap().text, b);
+    assert!(
+        !cas.diff("mix", "doc", 1, 2)
+            .await
+            .unwrap()
+            .stats
+            .is_identical
+    );
+    cas.verify("mix", "doc", 2).await.unwrap();
+    let chunks = textcas_core::chunk_text(&b, &cfg).chunks;
+    assert_eq!(
+        cas.chunk_store().put_chunks("mix", &chunks).await.unwrap(),
+        0
+    );
+    assert!(!cas
+        .chunk_store()
+        .has_chunk("other", &chunks[0].hash)
+        .await
+        .unwrap());
+    let mut bad = chunks[0].clone();
+    bad.bytes.push(0);
+    assert!(cas.chunk_store().put_chunks("mix", &[bad]).await.is_err());
+}
+
+#[cfg(feature = "zstd")]
+#[tokio::test]
+async fn compressed_and_plain_backends() {
+    let dir = TempDir::new().unwrap();
+    mixed_codec(InMemoryStore::new()).await;
+    mixed_codec(SqliteStore::open(dir.path().join("mix.db")).unwrap()).await;
+    mixed_codec(FsStore::open(dir.path().join("fs")).unwrap()).await;
 }

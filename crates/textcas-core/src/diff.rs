@@ -48,6 +48,8 @@ pub struct DiffPlan {
     pub segments: Vec<PlanSegment>,
     pub required_hashes: Vec<ChunkHash>,
     pub stats: DiffPlanStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trees: Option<Box<TreePlan>>,
 }
 
 impl DiffPlan {
@@ -173,8 +175,6 @@ pub struct DiffResult {
 pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> {
     old.validate_structure()?;
     new.validate_structure()?;
-    old.ensure_v01_entries_supported()?;
-    new.ensure_v01_entries_supported()?;
 
     if old.hash_alg != new.hash_alg {
         return Err(CoreError::HashAlgorithmMismatch {
@@ -183,7 +183,7 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
         });
     }
 
-    plan_entries(
+    let mut plan = plan_entries(
         old.hash_alg,
         &old.entries,
         old.total_bytes,
@@ -192,7 +192,21 @@ pub fn plan_diff(old: &Manifest, new: &Manifest) -> Result<DiffPlan, CoreError> 
         new.total_bytes,
         &new.content_hash,
         true,
-    )
+    )?;
+    if !plan.stats.is_identical
+        && old
+            .entries
+            .iter()
+            .chain(&new.entries)
+            .any(ManifestEntry::is_tree)
+    {
+        plan.trees = Some(Box::new(TreePlan {
+            old: old.entries.clone(),
+            new: new.entries.clone(),
+            draft_nodes: None,
+        }));
+    }
+    Ok(plan)
 }
 
 /// **Stage 1 (Zero I/O)**: Plan a two-stage diff between a stored [`Manifest`] and an
@@ -207,7 +221,6 @@ pub fn plan_diff_against_text(
     chunk_config: &ChunkConfig,
 ) -> Result<DiffPlan, CoreError> {
     manifest.validate_structure()?;
-    manifest.ensure_v01_entries_supported()?;
 
     if manifest.hash_alg != chunk_config.hash_alg {
         return Err(CoreError::HashAlgorithmMismatch {
@@ -218,7 +231,7 @@ pub fn plan_diff_against_text(
 
     let draft_chunked = chunk_text(draft_text, chunk_config);
 
-    plan_entries(
+    let mut plan = plan_entries(
         manifest.hash_alg,
         &manifest.entries,
         manifest.total_bytes,
@@ -227,7 +240,38 @@ pub fn plan_diff_against_text(
         draft_chunked.total_bytes,
         &draft_chunked.content_hash,
         false,
-    )
+    )?;
+    if !plan.stats.is_identical
+        && manifest
+            .entries
+            .iter()
+            .chain(&draft_chunked.entries)
+            .any(ManifestEntry::is_tree)
+    {
+        let mut nodes = HashMap::new();
+        if draft_chunked.entries.iter().any(ManifestEntry::is_tree) {
+            let mut bodies: HashMap<_, _> = draft_chunked
+                .chunks
+                .into_iter()
+                .map(|c| (c.hash, c.bytes))
+                .collect();
+            let mut pending = draft_chunked.entries.clone();
+            while let Some(entry) = pending.pop() {
+                if let ManifestEntry::Tree { ref hash, .. } = entry {
+                    if let Some(bytes) = bodies.remove(hash) {
+                        pending.extend(crate::tree::children(manifest.hash_alg, &entry, &bytes)?);
+                        nodes.insert(hash.clone(), bytes);
+                    }
+                }
+            }
+        }
+        plan.trees = Some(Box::new(TreePlan {
+            old: manifest.entries.clone(),
+            new: draft_chunked.entries,
+            draft_nodes: Some(nodes),
+        }));
+    }
+    Ok(plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +289,7 @@ fn plan_entries(
     if old_content_hash == new_content_hash && old_total_bytes == new_total_bytes {
         let skipped_chunks = old_entries
             .iter()
-            .filter(|e| matches!(e, ManifestEntry::Chunk { .. }))
+            .filter(|e| !matches!(e, ManifestEntry::Inline { .. }))
             .count();
         let segments = if old_entries.is_empty() && new_entries.is_empty() {
             Vec::new()
@@ -259,6 +303,7 @@ fn plan_entries(
             }]
         };
         return Ok(DiffPlan {
+            trees: None,
             segments,
             required_hashes: Vec::new(),
             stats: DiffPlanStats {
@@ -271,14 +316,23 @@ fn plan_entries(
         });
     }
 
-    let old_sigs: Vec<ChunkHash> = old_entries
+    align_entries(alg, old_entries, new_entries, collect_new_chunks)
+}
+
+fn align_entries(
+    alg: HashAlg,
+    old_entries: &[ManifestEntry],
+    new_entries: &[ManifestEntry],
+    collect_new_chunks: bool,
+) -> Result<DiffPlan, CoreError> {
+    let old_sigs: Vec<_> = old_entries
         .iter()
         .map(|e| entry_signature(alg, e))
-        .collect::<Result<_, _>>()?;
-    let new_sigs: Vec<ChunkHash> = new_entries
+        .collect();
+    let new_sigs: Vec<_> = new_entries
         .iter()
         .map(|e| entry_signature(alg, e))
-        .collect::<Result<_, _>>()?;
+        .collect();
 
     let old_offsets = compute_byte_offsets(old_entries);
     let new_offsets = compute_byte_offsets(new_entries);
@@ -302,7 +356,7 @@ fn plan_entries(
                 let new_range = new_index..(new_index + len);
                 let chunk_count = old_entries[old_range.clone()]
                     .iter()
-                    .filter(|e| matches!(e, ManifestEntry::Chunk { .. }))
+                    .filter(|e| !matches!(e, ManifestEntry::Inline { .. }))
                     .count();
                 unchanged_entries += len;
                 skipped_chunks += chunk_count;
@@ -381,10 +435,190 @@ fn plan_entries(
     };
 
     Ok(DiffPlan {
+        trees: None,
         segments,
         required_hashes,
         stats,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TreePlan {
+    old: Vec<ManifestEntry>,
+    new: Vec<ManifestEntry>,
+    draft_nodes: Option<HashMap<ChunkHash, Vec<u8>>>,
+}
+
+type Bodies = HashMap<ChunkHash, Vec<u8>>;
+
+fn changed_depth(entries: &[ManifestEntry], required: &BTreeSet<ChunkHash>) -> u32 {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ManifestEntry::Tree { hash, depth, .. } if required.contains(hash) => *depth,
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn expand(
+    entries: &mut Vec<ManifestEntry>,
+    required: &BTreeSet<ChunkHash>,
+    depth: u32,
+    bodies: &Bodies,
+    alg: HashAlg,
+) -> Result<(), CoreError> {
+    let mut next = Vec::new();
+    for entry in entries.drain(..) {
+        if let ManifestEntry::Tree {
+            ref hash,
+            depth: Some(d),
+            ..
+        } = entry
+        {
+            if d == depth && required.contains(hash) {
+                let bytes = bodies
+                    .get(hash)
+                    .ok_or_else(|| CoreError::MissingChunk { hash: hash.clone() })?;
+                next.extend(crate::tree::children(alg, &entry, bytes)?);
+                continue;
+            }
+        }
+        next.push(entry);
+    }
+    *entries = next;
+    Ok(())
+}
+
+impl DiffPlan {
+    /// Returns the next batch of missing addresses. Supply cumulative verified
+    /// bodies on each call. Draft node bytes are local and never requested.
+    pub fn missing_hashes(
+        &self,
+        alg: HashAlg,
+        bodies: &Bodies,
+    ) -> Result<Vec<ChunkHash>, CoreError> {
+        if let Some(tree) = &self.trees {
+            return Ok(tree.resolve(alg, self, bodies)?.missing);
+        }
+        Ok(self
+            .required_hashes
+            .iter()
+            .filter(|h| !bodies.contains_key(*h))
+            .cloned()
+            .collect())
+    }
+}
+
+struct Resolution {
+    missing: Vec<ChunkHash>,
+    old: Vec<ManifestEntry>,
+    new: Vec<ManifestEntry>,
+    plan: DiffPlan,
+}
+
+impl TreePlan {
+    fn resolve(
+        &self,
+        alg: HashAlg,
+        initial: &DiffPlan,
+        bodies: &Bodies,
+    ) -> Result<Resolution, CoreError> {
+        let mut old = self.old.clone();
+        let mut new = self.new.clone();
+        let mut loaded = BTreeSet::new();
+        let mut plan = DiffPlan {
+            segments: initial.segments.clone(),
+            required_hashes: initial.required_hashes.clone(),
+            stats: initial.stats.clone(),
+            trees: None,
+        };
+        for _ in 0..=crate::tree::MAX_TREE_DEPTH {
+            let mut left = BTreeSet::new();
+            let mut right = BTreeSet::new();
+            for segment in &plan.segments {
+                if let PlanSegment::Changed {
+                    old_entry_range: a,
+                    new_entry_range: b,
+                    ..
+                } = segment
+                {
+                    validate_entry_range("old", a, old.len())?;
+                    validate_entry_range("new", b, new.len())?;
+                    collect_chunk_hashes(&old[a.clone()], &mut left);
+                    collect_chunk_hashes(&new[b.clone()], &mut right);
+                }
+            }
+            // Expand only the deepest changed level. This also aligns trees
+            // across height changes before visiting their common children.
+            let depth = changed_depth(&old, &left).max(changed_depth(&new, &right));
+            let mut needed = BTreeSet::new();
+            for (entries, keys) in [(&old, &left), (&new, &right)] {
+                for entry in entries {
+                    match entry {
+                        ManifestEntry::Tree {
+                            hash,
+                            depth: Some(d),
+                            ..
+                        } if *d == depth && keys.contains(hash) => {
+                            needed.insert(hash.clone());
+                        }
+                        ManifestEntry::Chunk { hash, .. } if depth == 0 && keys.contains(hash) => {
+                            needed.insert(hash.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if self.draft_nodes.is_some() {
+                    break;
+                }
+            }
+            let missing: Vec<_> = needed
+                .iter()
+                .filter(|h| !bodies.contains_key(*h))
+                .cloned()
+                .collect();
+            loaded.extend(needed);
+            if depth == 0 || !missing.is_empty() {
+                plan.required_hashes = loaded.into_iter().collect();
+                plan.stats.required_unique_chunks = plan.required_hashes.len();
+                return Ok(Resolution {
+                    missing,
+                    old,
+                    new,
+                    plan,
+                });
+            }
+            expand(&mut old, &left, depth, bodies, alg)?;
+            expand(
+                &mut new,
+                &right,
+                depth,
+                self.draft_nodes.as_ref().unwrap_or(bodies),
+                alg,
+            )?;
+            plan = align_entries(alg, &old, &new, self.draft_nodes.is_none())?;
+        }
+        Err(CoreError::InvalidTree("too many expansion levels"))
+    }
+}
+
+// Convert leaf-level hunk indices back to enclosing root manifest entries.
+fn project(entries: &[ManifestEntry], result: &mut DiffResult, old: bool) {
+    let offsets = compute_byte_offsets(entries);
+    for hunk in &mut result.hunks {
+        let (bytes, range) = if old {
+            (&hunk.old_byte_range, &mut hunk.old_entry_range)
+        } else {
+            (&hunk.new_byte_range, &mut hunk.new_entry_range)
+        };
+        let start = offsets
+            .partition_point(|&x| x <= bytes.start)
+            .saturating_sub(1);
+        let end = offsets.partition_point(|&x| x < bytes.end);
+        *range = start..end.max(start);
+    }
 }
 
 /// **Stage 2 (Pure Compute)**: Compute fine-grained line diffs over only the changed spans
@@ -415,14 +649,32 @@ pub fn execute_diff_with_options(
 ) -> Result<DiffResult, CoreError> {
     old.validate_structure()?;
     new.validate_structure()?;
-    old.ensure_v01_entries_supported()?;
-    new.ensure_v01_entries_supported()?;
 
     if old.hash_alg != new.hash_alg {
         return Err(CoreError::HashAlgorithmMismatch {
             old: old.hash_alg,
             new: new.hash_alg,
         });
+    }
+
+    if let Some(tree) = &plan.trees {
+        if tree.old != old.entries || tree.new != new.entries || tree.draft_nodes.is_some() {
+            return Err(CoreError::InvalidDiffPlan(
+                "tree plan does not match inputs".into(),
+            ));
+        }
+        let resolved = tree.resolve(old.hash_alg, plan, chunks)?;
+        if let Some(hash) = resolved.missing.into_iter().next() {
+            return Err(CoreError::MissingChunk { hash });
+        }
+        let mut left = old.clone();
+        left.entries = resolved.old;
+        let mut right = new.clone();
+        right.entries = resolved.new;
+        let mut result = execute_diff_with_options(&left, &right, &resolved.plan, chunks, options)?;
+        project(&tree.old, &mut result, true);
+        project(&tree.new, &mut result, false);
+        return Ok(result);
     }
 
     let source = SegmentSource::Manifests { old, new, chunks };
@@ -464,7 +716,28 @@ pub fn execute_diff_against_text(
     options: &DiffOptions,
 ) -> Result<DiffResult, CoreError> {
     old.validate_structure()?;
-    old.ensure_v01_entries_supported()?;
+
+    if let Some(tree) = &plan.trees {
+        if tree.old != old.entries
+            || tree.draft_nodes.is_none()
+            || crate::tree::checked_size(&tree.new)? != draft_text.len() as u64
+        {
+            return Err(CoreError::InvalidDiffPlan(
+                "tree plan does not match inputs".into(),
+            ));
+        }
+        let resolved = tree.resolve(old.hash_alg, plan, chunks)?;
+        if let Some(hash) = resolved.missing.into_iter().next() {
+            return Err(CoreError::MissingChunk { hash });
+        }
+        let mut left = old.clone();
+        left.entries = resolved.old;
+        let mut result =
+            execute_diff_against_text(&left, draft_text, &resolved.plan, chunks, options)?;
+        project(&tree.old, &mut result, true);
+        project(&tree.new, &mut result, false);
+        return Ok(result);
+    }
 
     let source = SegmentSource::Draft {
         old,
@@ -1527,7 +1800,7 @@ fn resolve_pair_entry_text<'a>(
                 Ok(None)
             }
         }
-        (ManifestEntry::Tree { .. }, _) => Err(CoreError::UnsupportedEntryType("tree")),
+        (ManifestEntry::Tree { .. }, _) => Ok(None),
     }
 }
 
@@ -1545,7 +1818,7 @@ fn resolve_single_entry_text<'a>(
                 Ok(None)
             }
         }
-        ManifestEntry::Tree { .. } => Err(CoreError::UnsupportedEntryType("tree")),
+        ManifestEntry::Tree { .. } => Ok(None),
     }
 }
 
@@ -1838,12 +2111,15 @@ fn compute_line_byte_offsets(base_offset: u64, slices: &[&str]) -> Vec<u64> {
     offsets
 }
 
-fn entry_signature(alg: HashAlg, entry: &ManifestEntry) -> Result<ChunkHash, CoreError> {
-    match entry {
-        ManifestEntry::Inline { text } => Ok(hash_str(alg, text)),
-        ManifestEntry::Chunk { hash, .. } => Ok(hash.clone()),
-        ManifestEntry::Tree { .. } => Err(CoreError::UnsupportedEntryType("tree")),
-    }
+// A node can also occur verbatim as user input. Keep tree and text
+// signatures distinct even if the stored bytes have the same address.
+fn entry_signature(alg: HashAlg, entry: &ManifestEntry) -> (Option<u32>, ChunkHash, u64) {
+    let (depth, hash) = match entry {
+        ManifestEntry::Inline { text } => (None, hash_str(alg, text)),
+        ManifestEntry::Chunk { hash, .. } => (None, hash.clone()),
+        ManifestEntry::Tree { hash, depth, .. } => (*depth, hash.clone()),
+    };
+    (depth, hash, entry.byte_len())
 }
 
 fn compute_byte_offsets(entries: &[ManifestEntry]) -> Vec<u64> {
@@ -1859,7 +2135,7 @@ fn compute_byte_offsets(entries: &[ManifestEntry]) -> Vec<u64> {
 
 fn collect_chunk_hashes(entries: &[ManifestEntry], out: &mut BTreeSet<ChunkHash>) {
     for entry in entries {
-        if let ManifestEntry::Chunk { hash, .. } = entry {
+        if let ManifestEntry::Chunk { hash, .. } | ManifestEntry::Tree { hash, .. } = entry {
             out.insert(hash.clone());
         }
     }
@@ -1882,7 +2158,7 @@ fn assemble_slice(
                 buf.push_str(verified);
             }
             ManifestEntry::Tree { .. } => {
-                return Err(CoreError::UnsupportedEntryType("tree"));
+                return Err(CoreError::InvalidDiffPlan("unresolved tree".into()));
             }
         }
     }

@@ -31,3 +31,7 @@ pub use fs::FsStore;
 pub use memory::InMemoryStore;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteStore;
+
+mod codec;
+#[cfg(feature = "zstd")]
+pub use codec::CompressedChunkStore;

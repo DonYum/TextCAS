@@ -19,14 +19,13 @@ pub struct VerifyReport {
     pub unique_chunks_verified: usize,
 }
 
-/// Collect the deduplicated, sorted list of chunk hashes required to reconstruct `manifest`.
+/// Collect the deduplicated, sorted list of chunk hashes directly referenced by `manifest`.
 pub fn required_chunk_hashes(manifest: &Manifest) -> Result<Vec<ChunkHash>, CoreError> {
     manifest.validate_structure()?;
-    manifest.ensure_v01_entries_supported()?;
 
     let mut set = BTreeSet::new();
     for entry in &manifest.entries {
-        if let ManifestEntry::Chunk { hash, .. } = entry {
+        if let ManifestEntry::Chunk { hash, .. } | ManifestEntry::Tree { hash, .. } = entry {
             set.insert(hash.clone());
         }
     }
@@ -66,25 +65,66 @@ pub fn reconstruct_text(
     manifest: &Manifest,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
 ) -> Result<String, CoreError> {
-    manifest.validate_structure()?;
-    manifest.ensure_v01_entries_supported()?;
+    Ok(reconstruct(manifest, chunks)?.0)
+}
 
-    let mut output = String::with_capacity(manifest.total_bytes as usize);
-    for entry in &manifest.entries {
+#[derive(Default)]
+struct Counts {
+    inline: usize,
+    leaves: usize,
+    unique: BTreeSet<ChunkHash>,
+}
+
+fn append(
+    alg: HashAlg,
+    entries: &[ManifestEntry],
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+    output: &mut String,
+    counts: &mut Counts,
+) -> Result<(), CoreError> {
+    for entry in entries {
         match entry {
-            ManifestEntry::Inline { text } => output.push_str(text),
-            ManifestEntry::Chunk { hash, size } => {
+            ManifestEntry::Inline { text } => {
+                counts.inline += 1;
+                output.push_str(text);
+            }
+            ManifestEntry::Chunk { hash, .. } | ManifestEntry::Tree { hash, .. } => {
                 let bytes = chunks
                     .get(hash)
                     .ok_or_else(|| CoreError::MissingChunk { hash: hash.clone() })?;
-                let verified = verify_chunk(manifest.hash_alg, hash, *size, bytes)?;
-                output.push_str(verified);
-            }
-            ManifestEntry::Tree { .. } => {
-                return Err(CoreError::UnsupportedEntryType("tree"));
+                counts.unique.insert(hash.clone());
+                if entry.is_tree() {
+                    append(
+                        alg,
+                        &crate::tree::children(alg, entry, bytes)?,
+                        chunks,
+                        output,
+                        counts,
+                    )?;
+                } else {
+                    counts.leaves += 1;
+                    output.push_str(verify_chunk(alg, hash, entry.byte_len(), bytes)?);
+                }
             }
         }
     }
+    Ok(())
+}
+
+fn reconstruct(
+    manifest: &Manifest,
+    chunks: &HashMap<ChunkHash, Vec<u8>>,
+) -> Result<(String, Counts), CoreError> {
+    manifest.validate_structure()?;
+    let mut output = String::new();
+    let mut counts = Counts::default();
+    append(
+        manifest.hash_alg,
+        &manifest.entries,
+        chunks,
+        &mut output,
+        &mut counts,
+    )?;
 
     if output.len() as u64 != manifest.total_bytes {
         return Err(CoreError::TotalBytesMismatch {
@@ -101,7 +141,7 @@ pub fn reconstruct_text(
         });
     }
 
-    Ok(output)
+    Ok((output, counts))
 }
 
 /// Verify structural and cryptographic integrity of a manifest and all its referenced chunks.
@@ -109,32 +149,15 @@ pub fn verify_manifest_integrity(
     manifest: &Manifest,
     chunks: &HashMap<ChunkHash, Vec<u8>>,
 ) -> Result<VerifyReport, CoreError> {
-    let _reconstructed = reconstruct_text(manifest, chunks)?;
-
-    let mut inline_entries = 0usize;
-    let mut chunk_entries = 0usize;
-    let mut unique = BTreeSet::new();
-    for entry in &manifest.entries {
-        match entry {
-            ManifestEntry::Inline { .. } => inline_entries += 1,
-            ManifestEntry::Chunk { hash, .. } => {
-                chunk_entries += 1;
-                unique.insert(hash.clone());
-            }
-            ManifestEntry::Tree { .. } => {
-                return Err(CoreError::UnsupportedEntryType("tree"));
-            }
-        }
-    }
-
+    let (_, counts) = reconstruct(manifest, chunks)?;
     Ok(VerifyReport {
         scope_id: manifest.scope_id.clone(),
         doc_id: manifest.doc_id.clone(),
         version: manifest.version,
         total_bytes: manifest.total_bytes,
         content_hash: manifest.content_hash.clone(),
-        inline_entries,
-        chunk_entries,
-        unique_chunks_verified: unique.len(),
+        inline_entries: counts.inline,
+        chunk_entries: counts.leaves,
+        unique_chunks_verified: counts.unique.len(),
     })
 }

@@ -160,3 +160,43 @@ async fn postgres_tamper_rejects_reuse_and_rolls_back_other_chunks() {
     drop(db);
     driver.await.unwrap().unwrap();
 }
+
+#[cfg(feature = "zstd")]
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL"]
+async fn compressed_atomic_tree() {
+    use textcas_store::CompressedChunkStore;
+    let url = std::env::var("TEXTCAS_TEST_PG").unwrap();
+    let store = PostgresStore::connect(&url).await.unwrap();
+    let cfg = ChunkConfig {
+        max_chunk_bytes: Some(1024),
+        ..Default::default()
+    };
+    let cas = TextCas::new(store.clone(), CompressedChunkStore::new(store.clone()))
+        .with_chunk_config(cfg);
+    let data = "日志🍎".repeat(20000);
+    cas.save_version("pgz", "doc", &data, expect(0))
+        .await
+        .unwrap();
+    let raw: usize = chunk_text(&data, &cfg)
+        .chunks
+        .iter()
+        .map(|c| c.bytes.len())
+        .sum();
+    assert!(store.chunk_stats("pgz").await.unwrap().stored_bytes < raw as u64);
+    let opts = SaveOptions {
+        skip_if_unchanged: true,
+        ..expect(1)
+    };
+    assert!(
+        cas.save_version("pgz", "doc", &data, opts)
+            .await
+            .unwrap()
+            .unchanged
+    );
+    cas.save_version("pgz", "doc", "changed", expect(1))
+        .await
+        .unwrap();
+    cas.restore("pgz", "doc", 1, expect(2)).await.unwrap();
+    assert_eq!(cas.get_latest("pgz", "doc").await.unwrap().text, data);
+}

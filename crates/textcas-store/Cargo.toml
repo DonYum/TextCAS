@@ -9,11 +9,13 @@ description = "Async storage abstractions and pluggable backends (memory, fs, sq
 [features]
 default = ["memory", "fs", "sqlite"]
 memory = []
+zstd = ["dep:zstd"]
 fs = []
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:deadpool-postgres", "dep:tokio-postgres"]
 
 [dependencies]
+zstd = { version = "=0.13.2", optional = true, default-features = false }
 deadpool-postgres = { version = "=0.14.0", optional = true }
 tokio-postgres = { version = "=0.7.12", optional = true }
 async-trait.workspace = true
@@ -30,3 +32,8 @@ tempfile.workspace = true
 [[test]]
 name = "postgres"
 required-features = ["postgres"]
+
+[[bench]]
+name = "snapshots"
+harness = false
+required-features = ["memory", "zstd"]

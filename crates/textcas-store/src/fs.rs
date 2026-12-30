@@ -78,10 +78,7 @@ fn atomic_create_immutable(target: &Path, data: &[u8]) -> Result<bool, StoreErro
 
     let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("obj");
+    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("obj");
     let tmp_path = target.with_file_name(format!(".tmp-{}-{}-{}", file_name, pid, nonce));
 
     {
@@ -143,6 +140,14 @@ impl ChunkStore for FsStore {
         scope_id: &str,
         chunks: &[ChunkPayload],
     ) -> Result<usize, StoreError> {
+        self.put_with_encoding(scope_id, chunks, false).await
+    }
+    async fn put_with_encoding(
+        &self,
+        scope_id: &str,
+        chunks: &[ChunkPayload],
+        compress: bool,
+    ) -> Result<usize, StoreError> {
         validate_identifier("scope_id", scope_id)?;
         let this = self.clone();
         let scope = scope_id.to_string();
@@ -164,7 +169,7 @@ impl ChunkStore for FsStore {
                             HashAlg::Sha256,
                             &chunk.hash,
                             chunk.bytes.len() as u64,
-                            &existing,
+                            &crate::codec::decode(&chunk.hash, existing)?,
                         )?;
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -178,7 +183,8 @@ impl ChunkStore for FsStore {
             // the file first, verify the surviving file's integrity before treating as reused.
             let mut inserted = 0usize;
             for (chunk, target) in to_write {
-                if atomic_create_immutable(&target, &chunk.bytes)? {
+                if atomic_create_immutable(&target, &crate::codec::encode(&chunk.bytes, compress)?)?
+                {
                     inserted += 1;
                 } else {
                     let existing = fs::read(&target)?;
@@ -186,7 +192,7 @@ impl ChunkStore for FsStore {
                         HashAlg::Sha256,
                         &chunk.hash,
                         chunk.bytes.len() as u64,
-                        &existing,
+                        &crate::codec::decode(&chunk.hash, existing)?,
                     )?;
                 }
             }
@@ -212,7 +218,8 @@ impl ChunkStore for FsStore {
                 let path = this.chunk_path(&scope, &hash);
                 match fs::read(&path) {
                     Ok(bytes) => {
-                        out.insert(hash, bytes);
+                        let decoded = crate::codec::decode(&hash, bytes)?;
+                        out.insert(hash, decoded);
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => return Err(StoreError::Io(e)),

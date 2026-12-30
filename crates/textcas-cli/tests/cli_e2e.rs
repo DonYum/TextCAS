@@ -709,7 +709,7 @@ fn cli_rejects_corrupt_chunk_reuse_and_mismatched_manifest_on_sqlite_and_fs() {
             .join("chunks")
             .join(&chunk_hash[0..2])
             .join(chunk_hash);
-        std::fs::write(&chunk_path, "b".repeat(300)).unwrap();
+        std::fs::write(chunk_path, "b".repeat(300)).unwrap();
 
         let out = run_cli(&[
             "--backend", "fs", "--store", root_str, "--scope", "s1",
@@ -894,7 +894,7 @@ fn cli_skip_if_unchanged_rejects_corrupted_and_missing_chunks_on_sqlite_and_fs()
         if delete_chunk {
             std::fs::remove_file(&chunk_path).unwrap();
         } else {
-            std::fs::write(&chunk_path, "b".repeat(300)).unwrap();
+            std::fs::write(chunk_path, "b".repeat(300)).unwrap();
         }
 
         // Stale expected-version 0 must STILL return exit code 3 (conflict precedence).

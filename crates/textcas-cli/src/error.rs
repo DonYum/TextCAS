@@ -52,6 +52,7 @@ pub fn is_integrity_error(err: &CoreError) -> bool {
             | CoreError::ContentHashMismatch { .. }
             | CoreError::ManifestIdentityMismatch { .. }
             | CoreError::UnsupportedSchema(_)
+            | CoreError::InvalidTree(_)
             | CoreError::UnsupportedEntryType(_)
             | CoreError::InvalidVersion(_)
             | CoreError::InvalidParentVersion { .. }

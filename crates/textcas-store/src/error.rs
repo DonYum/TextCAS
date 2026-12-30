@@ -5,6 +5,10 @@ use textcas_core::CoreError;
 /// Errors returned by `textcas-store` backends and the high-level [`crate::TextCas`] service.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("compressed chunk requires the textcas-store zstd feature")]
+    CompressionUnavailable,
+    #[error("invalid compressed chunk")]
+    InvalidCompression,
     #[error(transparent)]
     Core(#[from] CoreError),
 
