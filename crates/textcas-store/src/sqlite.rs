@@ -1238,6 +1238,7 @@ impl AtomicGc for SqliteStore {
                     })?
                 };
 
+                let active_pins = crate::pins::active_pinned_hashes(&scope);
                 let candidates: Vec<(ChunkHash, u64)> = {
                     let mut stmt = tx
                         .prepare(
@@ -1258,7 +1259,7 @@ impl AtomicGc for SqliteStore {
                     for row in rows {
                         let (hash_str, size, created_at) = row.map_err(map_sqlite_tx_err)?;
                         let hash = ChunkHash::parse(hash_str)?;
-                        if reachable.contains(&hash) {
+                        if reachable.contains(&hash) || active_pins.contains(&hash) {
                             continue;
                         }
                         if let Some(cut) = cutoff {
@@ -1810,6 +1811,9 @@ impl ChunkMaintenance for SqliteStore {
                         )
                         .map_err(map_sqlite_tx_err)?;
                     for hash in &hashes {
+                        if crate::pins::is_protected(&scope, hash, created_before_unix) {
+                            continue;
+                        }
                         let row: Option<(i64, String)> = select_stmt
                             .query_row(params![&scope, hash.as_str()], |r| {
                                 Ok((r.get(0)?, r.get(1)?))

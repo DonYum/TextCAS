@@ -595,10 +595,14 @@ impl AtomicGc for InMemoryStore {
             }
         })?;
 
+        let active_pins = crate::pins::active_pinned_hashes(scope_id);
         let mut candidates = Vec::new();
         let mut candidate_bytes = 0u64;
         for (k, stored) in &guard.chunks {
-            if k.scope_id != scope_id || reachable.contains(&k.hash) {
+            if k.scope_id != scope_id
+                || reachable.contains(&k.hash)
+                || active_pins.contains(&k.hash)
+            {
                 continue;
             }
             if let Some(cut) = cutoff {
@@ -929,6 +933,9 @@ impl ChunkMaintenance for InMemoryStore {
         let mut deleted_chunks = 0u64;
         let mut deleted_bytes = 0u64;
         for hash in hashes {
+            if crate::pins::is_protected(scope_id, hash, created_before_unix) {
+                continue;
+            }
             let key = ChunkKey::new(scope_id, hash.clone());
             let eligible = match guard.chunks.get(&key) {
                 Some(stored) => created_before_unix

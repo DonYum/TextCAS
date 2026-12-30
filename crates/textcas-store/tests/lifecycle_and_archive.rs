@@ -1244,3 +1244,256 @@ async fn split_backend_sqlite_manifests_fs_chunks_hook_before_delete_preserves_r
         reused_body
     );
 }
+
+#[derive(Clone)]
+struct PauseBeforeManifestStore {
+    inner: SqliteStore,
+    gc_cas: TextCas<SqliteStore, FsStore>,
+    scope: String,
+    gc_report: Arc<std::sync::Mutex<Option<textcas_store::GcReport>>>,
+}
+
+#[async_trait::async_trait]
+impl ManifestStore for PauseBeforeManifestStore {
+    async fn append_manifest(
+        &self,
+        draft: textcas_store::ManifestDraft,
+    ) -> Result<textcas_store::AppendResult, StoreError> {
+        let report = self
+            .gc_cas
+            .gc(
+                &self.scope,
+                GcOptions {
+                    dry_run: false,
+                    min_age: Duration::ZERO,
+                },
+            )
+            .await?;
+        *self.gc_report.lock().unwrap() = Some(report);
+        self.inner.append_manifest(draft).await
+    }
+
+    async fn get_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        version: u64,
+    ) -> Result<Option<textcas_core::Manifest>, StoreError> {
+        self.inner.get_manifest(scope_id, doc_id, version).await
+    }
+
+    async fn get_latest_manifest(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Option<textcas_core::Manifest>, StoreError> {
+        self.inner.get_latest_manifest(scope_id, doc_id).await
+    }
+
+    async fn list_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<textcas_core::VersionSummary>, StoreError> {
+        self.inner.list_manifests(scope_id, doc_id).await
+    }
+
+    async fn list_documents(
+        &self,
+        scope_id: &str,
+    ) -> Result<Vec<textcas_store::DocumentSummary>, StoreError> {
+        self.inner.list_documents(scope_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ManifestMaintenance for PauseBeforeManifestStore {
+    async fn delete_document_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, StoreError> {
+        self.inner.delete_document_manifests(scope_id, doc_id).await
+    }
+
+    async fn delete_scope_manifests(&self, scope_id: &str) -> Result<(u64, u64), StoreError> {
+        self.inner.delete_scope_manifests(scope_id).await
+    }
+
+    async fn delete_manifest_versions(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        versions: &[u64],
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .delete_manifest_versions(scope_id, doc_id, versions)
+            .await
+    }
+
+    async fn list_scope_manifests(
+        &self,
+        scope_id: &str,
+    ) -> Result<Vec<textcas_core::Manifest>, StoreError> {
+        self.inner.list_scope_manifests(scope_id).await
+    }
+
+    async fn list_doc_manifests(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<textcas_core::Manifest>, StoreError> {
+        self.inner.list_doc_manifests(scope_id, doc_id).await
+    }
+
+    async fn put_manifest_exact(
+        &self,
+        manifest: &textcas_core::Manifest,
+    ) -> Result<textcas_store::ImportManifestOutcome, StoreError> {
+        let report = self
+            .gc_cas
+            .gc(
+                &self.scope,
+                GcOptions {
+                    dry_run: false,
+                    min_age: Duration::ZERO,
+                },
+            )
+            .await?;
+        *self.gc_report.lock().unwrap() = Some(report);
+        self.inner.put_manifest_exact(manifest).await
+    }
+}
+
+/// Deterministic regression for split-backend (SQLite manifests + FS chunks):
+/// writer reuses an old orphan chunk, pauses AFTER `put_chunks` and BEFORE `append_manifest`,
+/// while another instance runs `gc(..., min_age = 0)` on the same scope and sees 0 manifests.
+/// The reused chunk MUST NOT be reclaimed, and the saved document MUST pass `verify_scope`.
+#[tokio::test]
+async fn split_backend_save_reusing_old_orphan_paused_before_manifest_survives_zero_min_age_gc() {
+    let dir = TempDir::new().unwrap();
+    let sqlite = SqliteStore::open(dir.path().join("split-save-m.db")).unwrap();
+    let fs = FsStore::open(dir.path().join("split-save-c")).unwrap();
+    let plain_cas = TextCas::new(sqlite.clone(), fs.clone());
+
+    let scope = "split-pause-save";
+    let body = "A".repeat(3600);
+    plain_cas
+        .save_version(scope, "seed.md", &body, SaveOptions::default())
+        .await
+        .unwrap();
+    plain_cas.delete_document(scope, "seed.md").await.unwrap();
+
+    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_millis(50)))
+        .await
+        .unwrap();
+
+    let gc_report = Arc::new(std::sync::Mutex::new(None));
+    let hooked_m = PauseBeforeManifestStore {
+        inner: sqlite.clone(),
+        gc_cas: plain_cas.clone(),
+        scope: scope.to_string(),
+        gc_report: Arc::clone(&gc_report),
+    };
+    let writer_cas = TextCas::new(hooked_m, fs.clone());
+
+    let saved = writer_cas
+        .save_version(scope, "reused.md", &body, SaveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(saved.chunks_reused, 1);
+
+    let report = gc_report
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("GC hook must have fired before append_manifest");
+    assert_eq!(report.scanned_manifests, 0);
+    assert_eq!(
+        report.reclaimed_chunks, 0,
+        "in-flight reused chunk must be protected from min_age=0 GC before manifest publish"
+    );
+    assert_eq!(report.reclaimed_bytes, 0);
+
+    plain_cas.verify_scope(scope).await.unwrap();
+    assert_eq!(
+        plain_cas.get_latest(scope, "reused.md").await.unwrap().text,
+        body
+    );
+
+    // Once the document is deleted and no write pin is active, min_age=0 GC reclaims the chunk.
+    plain_cas.delete_document(scope, "reused.md").await.unwrap();
+    let after = plain_cas
+        .gc(
+            scope,
+            GcOptions {
+                dry_run: false,
+                min_age: Duration::ZERO,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.reclaimed_chunks, 1);
+    assert_eq!(after.reclaimed_bytes, 3600);
+}
+
+/// Deterministic regression for split-backend (SQLite manifests + FS chunks) NDJSON import:
+/// importer writes a new chunk to FS, pauses BEFORE `put_manifest_exact` publishes the manifest
+/// to SQLite, while another instance runs `gc(..., min_age = 0)` on the same scope and sees
+/// 0 manifests. The imported chunk MUST NOT be reclaimed, and the scope MUST pass `verify_scope`.
+#[tokio::test]
+async fn split_backend_ndjson_import_paused_before_manifest_survives_zero_min_age_gc() {
+    let src_mem = InMemoryStore::new();
+    let src_cas = TextCas::new(src_mem.clone(), src_mem);
+    let scope = "split-pause-import";
+    let body = "B".repeat(3600);
+    src_cas
+        .save_version(scope, "imported.md", &body, SaveOptions::default())
+        .await
+        .unwrap();
+
+    let mut archive_buf = Vec::new();
+    src_cas
+        .export_ndjson(scope, ExportOptions::default(), &mut archive_buf)
+        .await
+        .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let sqlite = SqliteStore::open(dir.path().join("split-import-m.db")).unwrap();
+    let fs = FsStore::open(dir.path().join("split-import-c")).unwrap();
+    let gc_cas = TextCas::new(sqlite.clone(), fs.clone());
+
+    let gc_report = Arc::new(std::sync::Mutex::new(None));
+    let hooked_m = PauseBeforeManifestStore {
+        inner: sqlite.clone(),
+        gc_cas: gc_cas.clone(),
+        scope: scope.to_string(),
+        gc_report: Arc::clone(&gc_report),
+    };
+    let import_cas = TextCas::new(hooked_m, fs.clone());
+
+    let import_report = import_cas
+        .import_ndjson(ImportOptions::default(), Cursor::new(&archive_buf))
+        .await
+        .unwrap();
+    assert_eq!(import_report.chunks_written, 1);
+    assert_eq!(import_report.manifests_inserted, 1);
+
+    let report = gc_report
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("GC hook must have fired before put_manifest_exact");
+    assert_eq!(report.scanned_manifests, 0);
+    assert_eq!(
+        report.reclaimed_chunks, 0,
+        "in-flight imported chunk must be protected from min_age=0 GC before manifest publish"
+    );
+    assert_eq!(report.reclaimed_bytes, 0);
+
+    gc_cas.verify_scope(scope).await.unwrap();
+    assert_eq!(
+        gc_cas.get_latest(scope, "imported.md").await.unwrap().text,
+        body
+    );
+}

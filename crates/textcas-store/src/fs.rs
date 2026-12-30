@@ -1003,6 +1003,7 @@ impl AtomicGc for FsStore {
                 }
             })?;
 
+            let active_pins = crate::pins::active_pinned_hashes(&scope);
             let chunks_dir = this.scope_dir(&scope).join("chunks");
             let mut candidates: Vec<(PathBuf, u64)> = Vec::new();
             let mut candidate_bytes = 0u64;
@@ -1024,7 +1025,7 @@ impl AtomicGc for FsStore {
                             continue;
                         }
                         let hash = ChunkHash::parse(name)?;
-                        if reachable.contains(&hash) {
+                        if reachable.contains(&hash) || active_pins.contains(&hash) {
                             continue;
                         }
                         let meta = chunk_entry.metadata()?;
@@ -1473,6 +1474,9 @@ impl ChunkMaintenance for FsStore {
             let mut deleted_chunks = 0u64;
             let mut deleted_bytes = 0u64;
             for hash in hashes {
+                if crate::pins::is_protected(&scope, &hash, created_before_unix) {
+                    continue;
+                }
                 let path = this.chunk_path(&scope, &hash);
                 let meta = match fs::metadata(&path) {
                     Ok(m) => m,

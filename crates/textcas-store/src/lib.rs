@@ -41,5 +41,6 @@ pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
 
 mod codec;
+mod pins;
 #[cfg(feature = "zstd")]
 pub use codec::CompressedChunkStore;
