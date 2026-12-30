@@ -593,6 +593,13 @@ where
         }
     }
 
+    // Pin every archive chunk from before writing chunks until after all manifests are published
+    // so split-backend GC (even with `min_age == 0`) cannot reclaim in-flight imported chunks.
+    let _write_pin = crate::pins::WritePinGuard::acquire(
+        &target_scope_id,
+        chunk_payloads.iter().map(|c| c.hash.clone()),
+    );
+
     // Commit chunks in deterministic ascending hash order (verifying any existing stored chunks).
     let mut chunks_written = 0u64;
     for batch in chunk_payloads.chunks(CHUNK_BATCH_SIZE) {

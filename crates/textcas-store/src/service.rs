@@ -178,6 +178,13 @@ where
 
         let normalized_chunks = normalize_chunks_for_write(&chunked.chunks)?;
         let unique_chunk_count = normalized_chunks.len();
+        // Pin all chunk/tree hashes from before writing chunks through manifest publication so
+        // split-backend GC (even at `min_age == 0`) cannot reclaim newly written or reused chunks
+        // while `append_manifest` is still in flight.
+        let _write_pin = crate::pins::WritePinGuard::acquire(
+            scope_id,
+            normalized_chunks.iter().map(|c| c.hash.clone()),
+        );
         let chunks_written = if normalized_chunks.is_empty() {
             0
         } else {
@@ -475,10 +482,22 @@ where
         validate_rfc3339_timestamp(&created_at)?;
 
         let target = self.get_manifest(scope_id, doc_id, target_version).await?;
+        let direct_hashes: Vec<ChunkHash> = target
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                ManifestEntry::Inline { .. } => None,
+                ManifestEntry::Chunk { hash, .. } | ManifestEntry::Tree { hash, .. } => {
+                    Some(hash.clone())
+                }
+            })
+            .collect();
+        let _direct_pin = crate::pins::WritePinGuard::acquire(scope_id, direct_hashes);
         // Verify all referenced chunks are intact before recording the restored version.
         let chunks = self
             .resolve_chunks(scope_id, |map| missing_chunks(&target, map))
             .await?;
+        let _all_pin = crate::pins::WritePinGuard::acquire(scope_id, chunks.keys().cloned());
         let _ = verify_manifest_integrity(&target, &chunks)?;
 
         let message = opts
@@ -953,17 +972,22 @@ where
         } else {
             sub_duration(gc_mark_start, opts.min_age)
         };
+        // Register active GC BEFORE scanning manifests so any in-flight split-backend writer
+        // (paused between chunk write and manifest commit, or starting concurrently) is tracked
+        // and protected through the end of sweep.
+        let gc_guard = crate::pins::GcGuard::enter(scope_id, sweep_cutoff);
 
         let manifests = self.manifests.list_scope_manifests(scope_id).await?;
         let scanned_manifests = manifests.len() as u64;
         let reachable = self
             .collect_reachable_chunks_async(scope_id, &manifests)
             .await?;
+        let pinned = crate::pins::protected_hashes(scope_id, gc_guard.cutoff());
 
         let mut candidates = Vec::new();
         let mut candidate_bytes = 0u64;
         for chunk in &stored_chunks {
-            if reachable.contains(&chunk.hash) {
+            if reachable.contains(&chunk.hash) || pinned.contains(&chunk.hash) {
                 continue;
             }
             if chunk.created_at_unix > sweep_cutoff {
@@ -984,13 +1008,14 @@ where
             });
         }
 
-        // Double-check live manifests immediately before sweep in split-backend mode so any
-        // manifest committed during mark phase preserves its referenced chunks.
+        // Double-check live manifests and active write pins immediately before sweep in
+        // split-backend mode so any concurrent writer preserves its referenced chunks.
         let refreshed_manifests = self.manifests.list_scope_manifests(scope_id).await?;
         let refreshed_reachable = self
             .collect_reachable_chunks_async(scope_id, &refreshed_manifests)
             .await?;
-        candidates.retain(|h| !refreshed_reachable.contains(h));
+        let refreshed_pinned = crate::pins::protected_hashes(scope_id, gc_guard.cutoff());
+        candidates.retain(|h| !refreshed_reachable.contains(h) && !refreshed_pinned.contains(h));
         if candidates.is_empty() {
             return Ok(GcReport {
                 scanned_manifests,
@@ -1003,8 +1028,9 @@ where
 
         let (reclaimed_chunks, reclaimed_bytes) = self
             .chunks
-            .delete_chunks(scope_id, &candidates, Some(sweep_cutoff))
+            .delete_chunks(scope_id, &candidates, Some(gc_guard.cutoff()))
             .await?;
+        drop(gc_guard);
 
         Ok(GcReport {
             scanned_manifests,

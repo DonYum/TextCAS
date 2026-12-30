@@ -680,6 +680,7 @@ impl AtomicGc for PostgresStore {
             )
             .await?;
 
+        let active_pins = crate::pins::active_pinned_hashes(scope);
         let mut candidate_hashes: Vec<String> = Vec::new();
         let mut candidate_bytes = 0u64;
         for row in chunk_rows {
@@ -687,7 +688,7 @@ impl AtomicGc for PostgresStore {
             let hash = ChunkHash::parse(hash_str.clone())?;
             let size: i64 = row.try_get(1)?;
             let created_at: SystemTime = row.try_get(2)?;
-            if reachable.contains(&hash) {
+            if reachable.contains(&hash) || active_pins.contains(&hash) {
                 continue;
             }
             if let Some(cut) = cutoff {
@@ -1107,7 +1108,14 @@ impl ChunkMaintenance for PostgresStore {
         if hashes.is_empty() {
             return Ok((0, 0));
         }
-        let keys: Vec<&str> = hashes.iter().map(ChunkHash::as_str).collect();
+        let keys: Vec<&str> = hashes
+            .iter()
+            .filter(|h| !crate::pins::is_protected(scope, h, created_before_unix))
+            .map(ChunkHash::as_str)
+            .collect();
+        if keys.is_empty() {
+            return Ok((0, 0));
+        }
         let db = self.client().await?;
         let rows = match created_before_unix {
             Some(cutoff) => {
