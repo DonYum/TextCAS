@@ -3,8 +3,8 @@ mod config;
 mod error;
 mod render;
 
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -14,11 +14,11 @@ use textcas_store::{ChunkStore, FsStore, ManifestStore, SaveOptions, SqliteStore
 
 use crate::completions::{generate_completions, Shell};
 use crate::config::{
-    format_config_toml, is_postgres_uri, resolve_color_only, resolve_config, BackendKind,
-    CliOverrides, ColorChoice, ResolvedConfig, Strategy, CONFIG_FILE_NAME, DEFAULT_FS_DIR,
-    DEFAULT_SCOPE, DEFAULT_SQLITE_FILE, WORKSPACE_DIR_NAME,
+    format_config_toml, is_postgres_uri, redact_store_display, resolve_color_only, resolve_config,
+    BackendKind, CliOverrides, ColorChoice, ResolvedConfig, Strategy, CONFIG_FILE_NAME,
+    DEFAULT_FS_DIR, DEFAULT_SCOPE, DEFAULT_SQLITE_FILE, WORKSPACE_DIR_NAME,
 };
-use crate::error::CliError;
+use crate::error::{CliError, EXIT_CODE_USAGE};
 use crate::render::{
     render_diff, render_init, render_log, render_ls, render_put, render_restore, render_stats,
     render_verify, Painter,
@@ -302,9 +302,47 @@ struct InitOutput {
     initialized: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct CompletionsOutput {
+    shell: Shell,
+    script: String,
+}
+
+fn args_request_json() -> bool {
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            if args_request_json() {
+                let payload = serde_json::json!({
+                    "error": "invalid_arguments",
+                    "code": EXIT_CODE_USAGE,
+                    "message": err.to_string().trim(),
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| err.to_string())
+                );
+                return ExitCode::from(EXIT_CODE_USAGE);
+            }
+            err.exit();
+        }
+    };
     let fallback_color = resolve_color_only(cli.color);
 
     let result = run(cli).await;
@@ -334,7 +372,16 @@ async fn run(cli: Cli) -> Result<(), (CliError, bool, Option<ColorChoice>)> {
     match &cli.command {
         Command::Completions { shell } => {
             let cmd = Cli::command();
-            print!("{}", generate_completions(*shell, &cmd));
+            let script = generate_completions(*shell, &cmd);
+            if cli.json {
+                print_json(&CompletionsOutput {
+                    shell: *shell,
+                    script,
+                })
+                .map_err(|e| (e, json, cli.color))?;
+            } else {
+                print!("{}", script);
+            }
             return Ok(());
         }
         Command::Init { path, force } => {
@@ -477,20 +524,16 @@ fn handle_init(
         inline_threshold,
         strategy,
     );
-    std::fs::write(&config_path, toml_text).map_err(|e| {
-        CliError::Message(format!(
-            "failed to write '{}': {}",
-            config_path.display(),
-            e
-        ))
-    })?;
+    write_private_config_file(&config_path, &toml_text)?;
+
+    let safe_store_display = redact_store_display(&resolved_store_display);
 
     if cli.json {
         let out = InitOutput {
             workspace_root: workspace_root.to_string_lossy().into_owned(),
             config_path: config_path.to_string_lossy().into_owned(),
             backend,
-            store: resolved_store_display,
+            store: safe_store_display,
             scope,
             inline_threshold,
             strategy,
@@ -508,12 +551,40 @@ fn handle_init(
                 &workspace_root.to_string_lossy(),
                 &config_path.to_string_lossy(),
                 backend,
-                &resolved_store_display,
+                &safe_store_display,
                 &scope,
                 &painter,
             )
         );
     }
+    Ok(())
+}
+
+fn write_private_config_file(path: &Path, content: &str) -> Result<(), CliError> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| {
+        CliError::Message(format!("failed to write '{}': {}", path.display(), e))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            CliError::Message(format!(
+                "failed to restrict permissions on '{}': {}",
+                path.display(),
+                e
+            ))
+        })?;
+    }
+    file.write_all(content.as_bytes()).map_err(|e| {
+        CliError::Message(format!("failed to write '{}': {}", path.display(), e))
+    })?;
     Ok(())
 }
 
@@ -640,9 +711,15 @@ where
         }
         Command::Log { doc_id, limit } => {
             let mut summaries = cas.list_versions(&cfg.scope, doc_id).await?;
-            if let Some(n) = limit {
-                if summaries.len() > *n {
-                    let keep_from = summaries.len() - *n;
+            if summaries.is_empty() {
+                return Err(CliError::Store(StoreError::DocumentNotFound {
+                    scope_id: cfg.scope.clone(),
+                    doc_id: doc_id.clone(),
+                }));
+            }
+            if let Some(n) = *limit {
+                if summaries.len() > n {
+                    let keep_from = summaries.len() - n;
                     summaries = summaries.split_off(keep_from);
                 }
             }
@@ -730,33 +807,11 @@ where
             version,
             all: _,
         } => {
-            let mut reports = Vec::new();
-            match (doc_id.as_deref(), version) {
-                (Some(doc), Some(v)) => {
-                    reports.push(cas.verify(&cfg.scope, doc, *v).await?);
-                }
-                (Some(doc), None) => {
-                    let versions = cas.list_versions(&cfg.scope, doc).await?;
-                    if versions.is_empty() {
-                        return Err(CliError::Store(StoreError::DocumentNotFound {
-                            scope_id: cfg.scope.clone(),
-                            doc_id: doc.to_string(),
-                        }));
-                    }
-                    for summary in versions {
-                        reports.push(cas.verify(&cfg.scope, doc, summary.version).await?);
-                    }
-                }
-                (None, _) => {
-                    let docs = cas.list_documents(&cfg.scope).await?;
-                    for doc in docs {
-                        let versions = cas.list_versions(&cfg.scope, &doc.doc_id).await?;
-                        for summary in versions {
-                            reports.push(cas.verify(&cfg.scope, &doc.doc_id, summary.version).await?);
-                        }
-                    }
-                }
-            }
+            let reports = match (doc_id.as_deref(), version) {
+                (Some(doc), Some(v)) => vec![cas.verify(&cfg.scope, doc, *v).await?],
+                (Some(doc), None) => cas.verify_document(&cfg.scope, doc).await?,
+                (None, _) => cas.verify_scope(&cfg.scope).await?,
+            };
 
             if cli.json {
                 print_json(&reports)?;

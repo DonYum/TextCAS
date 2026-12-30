@@ -37,13 +37,13 @@ jobs:
             cross_musl: true
             smoke_test: false
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin: textcas
             cross_musl: false
             smoke_test: true
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin: textcas
             cross_musl: false

@@ -28,8 +28,8 @@ curl -fsSL https://raw.githubusercontent.com/DonYum/TextCAS/main/install.sh | sh
 You can customize the install with environment variables:
 
 ```bash
-TEXTCAS_VERSION=v0.1.0 TEXTCAS_INSTALL_DIR=/usr/local/bin \
-  curl -fsSL https://raw.githubusercontent.com/DonYum/TextCAS/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/DonYum/TextCAS/main/install.sh | \
+  TEXTCAS_VERSION=v0.1.0 TEXTCAS_INSTALL_DIR=/usr/local/bin sh
 ```
 
 Windows (`x86_64`) and manual downloads: grab the archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/DonYum/TextCAS/releases).
@@ -110,7 +110,7 @@ Every command supports `--json` for deterministic machine-readable output:
 | --- | --- | --- |
 | `0` | Success | — |
 | `1` | General, I/O, configuration, or feature-disabled error | `error` / `config_error` / `feature_disabled` |
-| `2` | Invalid CLI usage or arguments (`clap`) | — |
+| `2` | Invalid CLI usage or arguments (`clap`) | `invalid_arguments` (when `--json` is set) |
 | `3` | Optimistic concurrency version conflict (`--expected-version`) | `version_conflict` |
 | `4` | Resource not found (workspace, document, or version) | `not_found` / `workspace_not_found` |
 | `5` | Cryptographic or structural integrity verification failure | `integrity_error` |

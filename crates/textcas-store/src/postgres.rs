@@ -229,7 +229,16 @@ impl ChunkStore for PostgresStore {
 
 fn decode(row: Row, scope: &str, doc: &str) -> Result<Manifest> {
     let version: i64 = row.try_get(0)?;
-    let m: Manifest = serde_json::from_str(row.try_get(1)?)?;
+    if version < 1 {
+        return Err(CoreError::InvalidVersion(0).into());
+    }
+    let raw: String = row.try_get(1)?;
+    let m: Manifest = serde_json::from_str(&raw).map_err(|e| {
+        StoreError::Integrity(format!(
+            "corrupted manifest JSON for {}/{} v{}: {}",
+            scope, doc, version, e
+        ))
+    })?;
     m.validate_structure()?;
     m.validate_identity(scope, doc, Some(version as u64))?;
     Ok(m)
@@ -439,9 +448,17 @@ impl ManifestStore for PostgresStore {
         for row in rows {
             let doc_id: String = row.try_get(0)?;
             let version: i64 = row.try_get(1)?;
+            if version < 1 {
+                return Err(CoreError::InvalidVersion(0).into());
+            }
             let raw: String = row.try_get(2)?;
             let cnt: i64 = row.try_get(3)?;
-            let m: Manifest = serde_json::from_str(&raw)?;
+            let m: Manifest = serde_json::from_str(&raw).map_err(|e| {
+                StoreError::Integrity(format!(
+                    "corrupted manifest JSON for {}/{} v{}: {}",
+                    scope, doc_id, version, e
+                ))
+            })?;
             m.validate_structure()?;
             m.validate_identity(scope, &doc_id, Some(version as u64))?;
             docs.push(DocumentSummary {

@@ -65,15 +65,11 @@ fn should_color(choice: ColorChoice, is_tty: bool) -> bool {
             if !is_tty {
                 return false;
             }
-            if let Ok(val) = std::env::var("NO_COLOR") {
-                if !val.is_empty() {
-                    return false;
-                }
+            if std::env::var("NO_COLOR").is_ok_and(|val| !val.is_empty()) {
+                return false;
             }
-            if let Ok(term) = std::env::var("TERM") {
-                if term.eq_ignore_ascii_case("dumb") {
-                    return false;
-                }
+            if std::env::var("TERM").is_ok_and(|term| term.eq_ignore_ascii_case("dumb")) {
+                return false;
             }
             true
         }

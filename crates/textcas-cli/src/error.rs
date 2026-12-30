@@ -4,7 +4,7 @@ use textcas_core::CoreError;
 use textcas_store::StoreError;
 
 pub const EXIT_CODE_FAILURE: u8 = 1;
-// Exit code 2 is reserved by clap for CLI usage / argument parsing errors.
+pub const EXIT_CODE_USAGE: u8 = 2;
 pub const EXIT_CODE_VERSION_CONFLICT: u8 = 3;
 pub const EXIT_CODE_NOT_FOUND: u8 = 4;
 pub const EXIT_CODE_INTEGRITY: u8 = 5;
@@ -67,6 +67,7 @@ impl CliError {
             CliError::Store(StoreError::DocumentNotFound { .. })
             | CliError::Store(StoreError::VersionNotFound { .. })
             | CliError::WorkspaceNotFound { .. } => EXIT_CODE_NOT_FOUND,
+            CliError::Store(StoreError::Integrity(_)) => EXIT_CODE_INTEGRITY,
             CliError::Store(StoreError::Core(core_err)) if is_integrity_error(core_err) => {
                 EXIT_CODE_INTEGRITY
             }
@@ -120,6 +121,11 @@ impl CliError {
                 "resource": "workspace",
                 "code": code,
                 "searched_from": searched_from.to_string_lossy(),
+                "message": msg,
+            }),
+            CliError::Store(StoreError::Integrity(_)) => serde_json::json!({
+                "error": "integrity_error",
+                "code": code,
                 "message": msg,
             }),
             CliError::Store(StoreError::Core(core_err)) if is_integrity_error(core_err) => {

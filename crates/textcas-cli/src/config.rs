@@ -147,6 +147,56 @@ pub fn is_postgres_uri(value: &str) -> bool {
     trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://")
 }
 
+/// Redact credentials embedded in PostgreSQL URIs before displaying in terminal or JSON output.
+pub fn redact_store_display(store: &str) -> String {
+    if !is_postgres_uri(store) {
+        return store.to_string();
+    }
+    let Some(scheme_end) = store.find("://") else {
+        return store.to_string();
+    };
+    let prefix = &store[..scheme_end + 3];
+    let rest = &store[scheme_end + 3..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    let suffix = &rest[auth_end..];
+
+    let redacted_authority = if let Some(at_idx) = authority.rfind('@') {
+        let userinfo = &authority[..at_idx];
+        let hostport = &authority[at_idx + 1..];
+        if let Some(colon_idx) = userinfo.find(':') {
+            format!("{}:***@{}", &userinfo[..colon_idx], hostport)
+        } else {
+            authority.to_string()
+        }
+    } else {
+        authority.to_string()
+    };
+
+    let redacted_suffix = redact_query_password(suffix);
+    format!("{}{}{}", prefix, redacted_authority, redacted_suffix)
+}
+
+fn redact_query_password(suffix: &str) -> String {
+    let Some(q_idx) = suffix.find('?') else {
+        return suffix.to_string();
+    };
+    let before_q = &suffix[..q_idx + 1];
+    let after_q = &suffix[q_idx + 1..];
+    let (query, fragment) = match after_q.find('#') {
+        Some(hash_idx) => (&after_q[..hash_idx], &after_q[hash_idx..]),
+        None => (after_q, ""),
+    };
+    let redacted_params: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if k.eq_ignore_ascii_case("password") => format!("{}=***", k),
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{}{}{}", before_q, redacted_params.join("&"), fragment)
+}
+
 /// Find the nearest `.textcas/config.toml` walking upward from `start_dir`.
 /// Returns `(workspace_root, config_file_path)`.
 pub fn find_workspace_config(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -286,31 +336,42 @@ pub fn resolve_config_with_sources(
         Cli = 4,
     }
 
-    let mut store_val: Option<(Layer, String)> = None;
-    if let Some(ref s) = cli.store {
-        store_val = Some((Layer::Cli, s.clone()));
-    } else if let Some(ref s) = env_layer.store {
-        store_val = Some((Layer::Env, s.clone()));
-    } else if let (Some(ref cfg), Some(ref path)) = (&workspace_cfg, &workspace_cfg_path) {
-        if let Some(ref s) = cfg.store {
-            store_val = Some((Layer::Workspace, resolve_store_relative_to_config(s, path)));
-        }
-    } else if let (Some(ref cfg), Some(ref path)) = (&user_cfg, &user_cfg_loaded_path) {
-        if let Some(ref s) = cfg.store {
-            store_val = Some((Layer::User, resolve_store_relative_to_config(s, path)));
-        }
-    }
+    let store_val = cli
+        .store
+        .as_ref()
+        .map(|s| (Layer::Cli, s.clone()))
+        .or_else(|| env_layer.store.as_ref().map(|s| (Layer::Env, s.clone())))
+        .or_else(|| {
+            workspace_cfg
+                .as_ref()
+                .and_then(|c| c.store.as_ref())
+                .zip(workspace_cfg_path.as_ref())
+                .map(|(s, p)| (Layer::Workspace, resolve_store_relative_to_config(s, p)))
+        })
+        .or_else(|| {
+            user_cfg
+                .as_ref()
+                .and_then(|c| c.store.as_ref())
+                .zip(user_cfg_loaded_path.as_ref())
+                .map(|(s, p)| (Layer::User, resolve_store_relative_to_config(s, p)))
+        });
 
-    let mut backend_val: Option<(Layer, BackendKind)> = None;
-    if let Some(b) = cli.backend {
-        backend_val = Some((Layer::Cli, b));
-    } else if let Some(b) = env_layer.backend {
-        backend_val = Some((Layer::Env, b));
-    } else if let Some(b) = workspace_cfg.as_ref().and_then(|c| c.backend) {
-        backend_val = Some((Layer::Workspace, b));
-    } else if let Some(b) = user_cfg.as_ref().and_then(|c| c.backend) {
-        backend_val = Some((Layer::User, b));
-    }
+    let backend_val = cli
+        .backend
+        .map(|b| (Layer::Cli, b))
+        .or_else(|| env_layer.backend.map(|b| (Layer::Env, b)))
+        .or_else(|| {
+            workspace_cfg
+                .as_ref()
+                .and_then(|c| c.backend)
+                .map(|b| (Layer::Workspace, b))
+        })
+        .or_else(|| {
+            user_cfg
+                .as_ref()
+                .and_then(|c| c.backend)
+                .map(|b| (Layer::User, b))
+        });
 
     let Some((store_layer, store)) = store_val else {
         return Err(CliError::WorkspaceNotFound {
@@ -375,12 +436,9 @@ pub fn resolve_color_only(cli_color: Option<ColorChoice>) -> ColorChoice {
     if let Some(c) = cli_color {
         return c;
     }
-    if let Some(raw) = non_empty_env("TEXTCAS_COLOR") {
-        if let Ok(c) = ColorChoice::parse(&raw) {
-            return c;
-        }
-    }
-    ColorChoice::Auto
+    non_empty_env("TEXTCAS_COLOR")
+        .and_then(|raw| ColorChoice::parse(&raw).ok())
+        .unwrap_or(ColorChoice::Auto)
 }
 
 pub fn load_config_file(path: &Path) -> Result<ConfigFile, CliError> {
@@ -459,10 +517,11 @@ pub fn parse_config_toml(input: &str, path: &Path) -> Result<ConfigFile, CliErro
 
         // Ignore unknown sections so future extensions do not break existing configs,
         // while parsing root keys and `[textcas]` / `[defaults]` / `[store]` tables.
-        if let Some(ref sec) = section {
-            if sec != "textcas" && sec != "defaults" && sec != "store" {
-                continue;
-            }
+        if matches!(
+            section.as_deref(),
+            Some(sec) if sec != "textcas" && sec != "defaults" && sec != "store"
+        ) {
+            continue;
         }
 
         let Some((key_raw, val_raw)) = trimmed.split_once('=') else {
@@ -781,5 +840,54 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, CliError::WorkspaceNotFound { .. }));
         assert_eq!(err.exit_code(), crate::error::EXIT_CODE_NOT_FOUND);
+    }
+
+    #[test]
+    fn workspace_scope_only_falls_back_to_user_config_store() {
+        let tmp = TempDir::new().unwrap();
+        let ws_dir = tmp.path().join(WORKSPACE_DIR_NAME);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::write(ws_dir.join(CONFIG_FILE_NAME), "scope = \"ws-only-scope\"\n").unwrap();
+
+        let user_cfg = tmp.path().join("global-config.toml");
+        std::fs::write(
+            &user_cfg,
+            "backend = \"fs\"\nstore = \"global-fs-store\"\nscope = \"global-scope\"\n",
+        )
+        .unwrap();
+
+        let resolved = resolve_config_with_sources(
+            &CliOverrides::default(),
+            &ConfigFile::default(),
+            tmp.path(),
+            Some(&user_cfg),
+        )
+        .unwrap();
+        assert_eq!(resolved.scope, "ws-only-scope");
+        assert_eq!(resolved.backend, BackendKind::Fs);
+        assert_eq!(
+            PathBuf::from(&resolved.store),
+            tmp.path().join("global-fs-store")
+        );
+    }
+
+    #[test]
+    fn redact_store_display_hides_postgres_passwords() {
+        assert_eq!(
+            redact_store_display("postgres://alice:s3cr3t@db.example.com:5432/textcas"),
+            "postgres://alice:***@db.example.com:5432/textcas"
+        );
+        assert_eq!(
+            redact_store_display("postgresql://:onlypass@localhost/textcas?password=xyz&sslmode=require"),
+            "postgresql://:***@localhost/textcas?password=***&sslmode=require"
+        );
+        assert_eq!(
+            redact_store_display("postgres://alice@localhost:5432/textcas"),
+            "postgres://alice@localhost:5432/textcas"
+        );
+        assert_eq!(
+            redact_store_display("/tmp/.textcas/store.db"),
+            "/tmp/.textcas/store.db"
+        );
     }
 }

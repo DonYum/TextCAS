@@ -104,6 +104,16 @@ fn atomic_create_immutable(target: &Path, data: &[u8]) -> Result<bool, StoreErro
     }
 }
 
+fn decode_stored_manifest(bytes: &[u8], path: &Path) -> Result<Manifest, StoreError> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        StoreError::Integrity(format!(
+            "corrupted manifest JSON at '{}': {}",
+            path.display(),
+            e
+        ))
+    })
+}
+
 fn parse_version_filename(name: &str) -> Option<u64> {
     let stripped = name.strip_prefix('v')?.strip_suffix(".json")?;
     stripped.parse::<u64>().ok().filter(|&v| v >= 1)
@@ -241,10 +251,12 @@ impl ChunkStore for FsStore {
                     if !chunk_entry.file_type()?.is_file() {
                         continue;
                     }
-                    if let Some(name) = chunk_entry.file_name().to_str() {
-                        if name.starts_with('.') {
-                            continue;
-                        }
+                    if chunk_entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with('.'))
+                    {
+                        continue;
                     }
                     unique_chunks += 1;
                     stored_bytes += chunk_entry.metadata()?.len();
@@ -281,7 +293,7 @@ impl ManifestStore for FsStore {
                 }
                 let latest_path = this.manifest_path(&draft.scope_id, &draft.doc_id, latest);
                 let bytes = fs::read(&latest_path)?;
-                let existing: Manifest = serde_json::from_slice(&bytes)?;
+                let existing = decode_stored_manifest(&bytes, &latest_path)?;
                 existing.validate_structure()?;
                 existing.validate_identity(&draft.scope_id, &draft.doc_id, Some(latest))?;
                 if existing.hash_alg == draft.hash_alg
@@ -421,7 +433,7 @@ impl ManifestStore for FsStore {
         let expected_doc = doc_id.to_string();
         tokio::task::spawn_blocking(move || match fs::read(&path) {
             Ok(bytes) => {
-                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                let manifest = decode_stored_manifest(&bytes, &path)?;
                 manifest.validate_structure()?;
                 manifest.validate_identity(&expected_scope, &expected_doc, Some(version))?;
                 Ok(Some(manifest))
@@ -451,7 +463,7 @@ impl ManifestStore for FsStore {
             };
             let path = this.manifest_path(&scope, &doc, latest);
             let bytes = fs::read(&path)?;
-            let manifest: Manifest = serde_json::from_slice(&bytes)?;
+            let manifest = decode_stored_manifest(&bytes, &path)?;
             manifest.validate_structure()?;
             manifest.validate_identity(&scope, &doc, Some(latest))?;
             Ok(Some(manifest))
@@ -477,7 +489,7 @@ impl ManifestStore for FsStore {
             for v in versions {
                 let path = this.manifest_path(&scope, &doc, v);
                 let bytes = fs::read(&path)?;
-                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                let manifest = decode_stored_manifest(&bytes, &path)?;
                 manifest.validate_structure()?;
                 manifest.validate_identity(&scope, &doc, Some(v))?;
                 summaries.push(manifest.summary());
@@ -511,7 +523,7 @@ impl ManifestStore for FsStore {
                 };
                 let manifest_file = doc_path.join(format!("v{:010}.json", latest));
                 let bytes = fs::read(&manifest_file)?;
-                let manifest: Manifest = serde_json::from_slice(&bytes)?;
+                let manifest = decode_stored_manifest(&bytes, &manifest_file)?;
                 manifest.validate_structure()?;
                 if manifest.scope_id != scope {
                     return Err(StoreError::from(CoreError::ManifestIdentityMismatch {

@@ -485,7 +485,8 @@ where
         Ok(appended.manifest)
     }
 
-    /// Verify full structural and cryptographic integrity of a stored version.
+    /// Verify full structural, referential (`parent_version` / `restored_from`), and
+    /// cryptographic integrity of a stored version.
     pub async fn verify(
         &self,
         scope_id: &str,
@@ -493,6 +494,8 @@ where
         version: u64,
     ) -> Result<VerifyReport, StoreError> {
         let manifest = self.get_manifest(scope_id, doc_id, version).await?;
+        self.verify_manifest_references(scope_id, doc_id, &manifest)
+            .await?;
         let required = required_chunk_hashes(&manifest)?;
         let chunks = if required.is_empty() {
             HashMap::new()
@@ -500,6 +503,81 @@ where
             self.chunks.get_chunks(scope_id, &required).await?
         };
         Ok(verify_manifest_integrity(&manifest, &chunks)?)
+    }
+
+    /// Verify version chain continuity (`1..=latest`), manifest references, and cryptographic
+    /// integrity for every version of `(scope_id, doc_id)`.
+    pub async fn verify_document(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+    ) -> Result<Vec<VerifyReport>, StoreError> {
+        let versions = self.list_versions(scope_id, doc_id).await?;
+        if versions.is_empty() {
+            return Err(StoreError::DocumentNotFound {
+                scope_id: scope_id.to_string(),
+                doc_id: doc_id.to_string(),
+            });
+        }
+        for (idx, summary) in versions.iter().enumerate() {
+            let expected = (idx as u64) + 1;
+            if summary.version != expected {
+                return Err(StoreError::Integrity(format!(
+                    "missing version v{} in history of {}/{} (found v{})",
+                    expected, scope_id, doc_id, summary.version
+                )));
+            }
+        }
+        let mut reports = Vec::with_capacity(versions.len());
+        for summary in versions {
+            reports.push(self.verify(scope_id, doc_id, summary.version).await?);
+        }
+        Ok(reports)
+    }
+
+    /// Verify every version of every document stored under `scope_id`.
+    pub async fn verify_scope(&self, scope_id: &str) -> Result<Vec<VerifyReport>, StoreError> {
+        let docs = self.list_documents(scope_id).await?;
+        let mut reports = Vec::new();
+        for doc in docs {
+            reports.extend(self.verify_document(scope_id, &doc.doc_id).await?);
+        }
+        Ok(reports)
+    }
+
+    async fn verify_manifest_references(
+        &self,
+        scope_id: &str,
+        doc_id: &str,
+        manifest: &Manifest,
+    ) -> Result<(), StoreError> {
+        if let Some(pv) = manifest.parent_version {
+            if self
+                .manifests
+                .get_manifest(scope_id, doc_id, pv)
+                .await?
+                .is_none()
+            {
+                return Err(StoreError::Integrity(format!(
+                    "dangling parent_version v{} referenced by {}/{} v{}",
+                    pv, scope_id, doc_id, manifest.version
+                )));
+            }
+        }
+        if let Some(rf) = manifest.restored_from {
+            if self
+                .manifests
+                .get_manifest(scope_id, doc_id, rf)
+                .await?
+                .is_none()
+            {
+                return Err(StoreError::Integrity(format!(
+                    "dangling restored_from v{} referenced by {}/{} v{}",
+                    rf, scope_id, doc_id, manifest.version
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn verify_manifest_chunks(

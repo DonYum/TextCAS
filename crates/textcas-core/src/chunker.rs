@@ -155,11 +155,11 @@ fn markdown_block_boundaries(text: &str) -> Vec<usize> {
             Event::End(_) => {
                 depth = depth.saturating_sub(1);
             }
-            Event::Rule | Event::Html(_) => {
-                if depth == 0 && range.start > last_cut && text.is_char_boundary(range.start) {
-                    boundaries.push(range.start);
-                    last_cut = range.start;
-                }
+            Event::Rule | Event::Html(_)
+                if depth == 0 && range.start > last_cut && text.is_char_boundary(range.start) =>
+            {
+                boundaries.push(range.start);
+                last_cut = range.start;
             }
             _ => {}
         }
