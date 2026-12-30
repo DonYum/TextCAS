@@ -1,5 +1,5 @@
 //! Canonical, bounded sub-manifests in the same content-addressed space as leaves.
-use crate::hash::{digest_to_chunk_hash, hash_bytes_raw};
+use crate::hash::hash_bytes_raw;
 use crate::{verify_chunk, ChunkHash, CoreError, HashAlg, ManifestEntry as Entry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -82,7 +82,7 @@ pub(crate) fn build(
     mut text: &str,
     limit: usize,
     alg: HashAlg,
-    store: &mut HashMap<[u8; 32], (ChunkHash, Vec<u8>)>,
+    store: &mut crate::chunker::Payloads,
 ) -> Entry {
     use fastcdc::v2020::{FastCDC, MAXIMUM_MAX, MAXIMUM_MIN};
     let max = limit.min(MAXIMUM_MAX as usize) as u32;
@@ -102,13 +102,7 @@ pub(crate) fn build(
         }
         let bytes = &text.as_bytes()[..end];
         let digest = hash_bytes_raw(alg, bytes);
-        let hash = if let Some((existing_hash, _)) = store.get(&digest) {
-            existing_hash.clone()
-        } else {
-            let hash = digest_to_chunk_hash(&digest);
-            store.insert(digest, (hash.clone(), bytes.to_vec()));
-            hash
-        };
+        let hash = store.intern(digest, bytes);
         entries.push(Entry::Chunk {
             hash,
             size: end as u64,
@@ -132,13 +126,7 @@ pub(crate) fn build(
                 )
                 .expect("scalar JSON fields");
                 let digest = hash_bytes_raw(alg, &node_buf);
-                let hash = if let Some((existing_hash, _)) = store.get(&digest) {
-                    existing_hash.clone()
-                } else {
-                    let hash = digest_to_chunk_hash(&digest);
-                    store.insert(digest, (hash.clone(), node_buf.clone()));
-                    hash
-                };
+                let hash = store.intern(digest, &node_buf);
                 Entry::Tree {
                     hash,
                     size,

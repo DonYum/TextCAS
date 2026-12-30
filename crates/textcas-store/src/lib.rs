@@ -41,6 +41,7 @@ pub use memory::InMemoryStore;
 pub use sqlite::SqliteStore;
 
 mod codec;
+mod reuse;
 mod pins;
 mod file_lock;
 #[cfg(feature = "zstd")]

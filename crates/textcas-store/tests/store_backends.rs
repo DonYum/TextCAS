@@ -1755,6 +1755,34 @@ impl ChunkStore for FaultyReadChunkStore {
 }
 
 #[tokio::test]
+async fn split_racing_skip_must_match_actual_input_even_when_returned_version_is_valid() {
+    let seed = InMemoryStore::new();
+    let original = "a".repeat(300);
+    let stored = TextCas::new(seed.clone(), seed.clone())
+        .save_version("s", "d", &original, SaveOptions::default())
+        .await
+        .unwrap();
+    let manifests = RacingUnchangedManifestStore {
+        returned_manifest: stored.manifest,
+    };
+    let cas = TextCas::new(manifests, seed.clone());
+    let result = cas
+        .save_version(
+            "s",
+            "d",
+            &"b".repeat(300),
+            SaveOptions {
+                skip_if_unchanged: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(StoreError::Integrity(_))));
+    assert_eq!(cas.get_version("s", "d", 1).await.unwrap().text, original);
+    assert_eq!(seed.list_manifests("s", "d").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn concurrent_dedup_return_path_rejects_corrupted_and_missing_chunks() {
     let scope = "race-verify";
     let doc = "doc";
