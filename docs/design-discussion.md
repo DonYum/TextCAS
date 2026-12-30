@@ -121,18 +121,18 @@
 
 | 语言 | 优势 | 短板 | 适用定位 |
 | --- | --- | --- | --- |
-| **Rust（推荐首选，主内核）** | UTF-8 零拷贝切片（`&str`）与强类型 `enum` 天然契合 Manifest / Diff AST 建模；无 GC 抖动，适合 MB 级大文本与高频快照的并发分块/Diff；文本/存储生态极度契合（`pulldown-cmark`、`similar`/`imara-diff`、`blake3`、`fastcdc`、`zstd`）；**采用 Sans-I/O 纯核心后，可一套代码覆盖 CLI、独立服务、小体积 WASM（无 GC 运行时）、Python（PyO3）与 Node（napi-rs）绑定** | 异步存储层与生命周期上手门槛高于 Go；若 Go 后端需要同进程与业务表共享数据库事务（如 `*pgx.Tx`），Rust 无法直接零成本内嵌，需通过独立服务或遵循同规范的轻量适配层衔接 | **独立通用核心引擎（CLI / 独立服务 / WASM / 多语言绑定）** |
-| **Go（按需轻量适配）** | 并发与数据库/网络 I/O 编写平直、研发门槛低；在 Go 业务后端中可原生 `import` 零 FFI 开销，直接复用 `*pgx.Tx` 与业务表同事务写入 | WASM 产物体积大且携带完整 GC 运行时；通过 CGO 暴露给 Python/Node/C 需嵌整套 Go Runtime，跨语言嵌入受限；高级 Diff / FastCDC 生态弱于 Rust | **Go 业务侧按需补充的轻量同事务读写适配层** |
+| **Rust（推荐首选，主内核）** | UTF-8 零拷贝切片（`&str`）与强类型 `enum` 天然契合 Manifest / Diff AST 建模；无 GC 抖动，适合 MB 级大文本与高频快照的并发分块/Diff；文本/存储生态极度契合（`pulldown-cmark`、`similar`/`imara-diff`、`blake3`、`fastcdc`、`zstd`）；**采用 Sans-I/O 纯核心后，可一套代码覆盖 CLI、独立服务、小体积 WASM（无 GC 运行时）、Python（PyO3）与 Node（napi-rs）绑定** | 异步存储层与生命周期上手门槛高于 Go；若 Go 后端需要同进程与业务表共享数据库本地事务（如 pgx v5 的 `pgx.Tx`），Rust 无法直接零成本内嵌——独立服务或 Sidecar 自行写库无法加入调用方的本地事务，需要原子提交时必须由遵循同规范的 Go 适配层使用业务方传入的同一事务写入 | **独立通用核心引擎（CLI / 独立服务 / WASM / 多语言绑定）** |
+| **Go（按需轻量适配）** | 并发与数据库/网络 I/O 编写平直、研发门槛低；在 Go 业务后端中可原生 `import` 零 FFI 开销，直接接收 `pgx.Tx`（或 `*sql.Tx`）与业务表同事务写入 | WASM 产物体积大且携带完整 GC 运行时；通过 CGO 暴露给 Python/Node/C 需嵌整套 Go Runtime，跨语言嵌入受限；高级 Diff / FastCDC 生态弱于 Rust | **Go 业务侧按需补充的轻量同事务读写适配层** |
 | **TypeScript / Node.js** | 前端、Electron 桌面端与 Node 全栈直接共享类型，原型最快 | 大文本并发 Diff、压缩与长驻服务端内存表现不如 Rust/Go；非 JS 后端难以复用 | **优先消费 Rust 编译的 WASM / `napi-rs` 产物；纯 TS 仅作极轻场景备选** |
 
 > **已拍板路线（BEIY-132）**：**先定语言无关的 `spec/` 规范，主内核采用 Rust（Sans-I/O 纯核心 + 独立异步存储/服务层），必要时按同一套规范补轻量 Go 读写适配**。
 > - **`spec/` 先行**：把 Manifest/Chunk 的 JSON Schema、规范化哈希计算规则与跨语言黄金测试向量（golden test vectors）固化在 `spec/` 中，作为唯一格式事实来源；
 > - **Rust 主内核（Sans-I/O 分层）**：核心 crate `textcas-core` 保持纯同步、零 I/O、零 `tokio`，既把 Rust 在异步生命周期上的工程复杂度隔绝在存储层之外，又让同一份核心代码可直接编译为 CLI、独立服务、WASM 与 Python/Node 绑定；
-> - **按需补轻量 Go 适配**：当且仅当上游 Go 后端存在“与业务表同进程共享 PostgreSQL 事务”的硬需求时，在 `adapters/go/` 基于同一套 `spec/` 补齐最小读写适配并跑通同一份黄金测试向量，保证跨语言 100% 互通。
+> - **按需补轻量 Go 适配**：当且仅当上游 Go 后端存在“与业务表同进程共享 PostgreSQL 本地事务”的硬需求时，在 `adapters/go/` 基于同一套 `spec/` 补齐最小读写适配，使用业务方传入的同一事务（`pgx.Tx` / `*sql.Tx`）原子写入。**未来 Go 适配的跨语言互通验收要求**：须跑通 `spec/vectors/` 全部黄金测试向量，并补齐 Rust/Go 双向互读与 PostgreSQL 同事务集成实测（黄金测试向量仅覆盖已有样例；当前仅完成 Rust 侧 v0.1，尚无 Go 互读或 PostgreSQL 同事务实测）。
 
 ### 4.2 存储引擎选型（通过 `Store` 接口解耦）
 
-建议核心层仅依赖两个极简抽象接口：`ManifestStore`（版本元数据与清单）与 `ChunkStore`（不可变内容块），在 Rust 存储层通过 Cargo feature flag 按需启用具体后端：
+在 Sans-I/O 分层下，纯核心 `textcas-core` **不依赖**任何存储接口；两个异步存储抽象接口 `ManifestStore`（版本元数据与清单）与 `ChunkStore`（不可变内容块）定义在存储层 `crates/textcas-store/src/traits.rs` 中，由服务编排层 `TextCas`（`crates/textcas-store/src/service.rs`）按需拉取元数据与变动块后传入纯核心计算，各具体存储后端在 Rust 存储层通过 Cargo feature flag 按需启用：
 
 | 存储后端 | 定位 | 特点 |
 | --- | --- | --- |
