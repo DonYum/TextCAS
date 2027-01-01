@@ -189,3 +189,44 @@ textcas/                              # Cargo Workspace
 5. **租户隔离与工具链约束**：
    - `ChunkStore` 从 v0.1 起全接口强制绑定 `(scope_id, hash)` 作用域隔离键（SQLite `PRIMARY KEY (scope_id, hash)`、FS 按 `sha256(scope_id)` 分目录隔离、Memory 按 `(scope_id, hash)` 建键），不提供裸哈希全局查询；
    - Workspace 与依赖版本兼容 `rustc 1.75.0`（MSRV `1.75`）。
+
+---
+
+## 6. 常见设计问答与实践边界
+
+### 6.1 为什么 Manifest 采用 JSON，而不是 YAML / TOML 或纯文本占位符？
+
+设计上区分「面向人手写的配置」与「面向机器存储与协议的数据」：本地配置文件（`.textcas/config.toml`）使用 **TOML**，而落盘的 Manifest、递归 Tree 节点与便携归档（NDJSON）采用 **JSON**，原因如下：
+
+- **避免纯文本定界符冲突与注入**：若在纯文本中嵌入 `<<hash>>` 占位符，正文出现相似字面量时需要转义，且存在伪造块引用的风险。结构化 JSON 零转义；底层 `chunks` 存储的依然是原始 UTF-8 文本字节，无任何 JSON 包装。
+- **数据库原生约束**：PostgreSQL（`spec/postgres.sql`）直接以 `JSONB` 存储 Manifest，并在数据库层通过 `CHECK (manifest @> ...)` 与 `manifest->>'content_hash'` 强制约束一致性；YAML/TOML 缺乏原生数据库类型支持。
+- **字节无损与确定性哈希**：TextCAS 要求原样保留所有换行符与空白，且 `Tree` 节点以唯一规范序列化字节计算 SHA-256。YAML 存在缩进敏感、隐式类型转换与多行块尾换行裁剪等复杂规则；TOML 原生不支持 `null`（难以直接表达 `parent_version: null`）且表达异构对象数组较冗长。JSON 语法最小、无歧义，最便于跨实现保证规范编码一致。
+- **跨语言零依赖与流式生态**：Go 标准库（`adapters/go/` 要求纯 stdlib 零外部依赖）、浏览器/WASM 与 Python 均内置 JSON，无需引入第三方解析库及处理方言差异；同时天然对接 JSON Schema（`spec/*.schema.json`）和逐行流式迁移的 NDJSON。
+
+### 6.2 默认切分粒度与存放 JSON 等结构化文本时的边界
+
+写侧默认按**语义块/段落**而非单行 `\n` 切分（`crates/textcas-core/src/chunker.rs`），以避免短行导致小块与哈希索引膨胀：
+
+- **`markdown`（默认）**：基于 `pulldown-cmark` 仅在 CommonMark/GFM **顶层块（`depth == 0`）起始偏移**处切分。标题、段落、整个列表、代码块、表格、引用块各算一个顶层块，因此多行列表项（`depth == 1`）会作为一个整体片段保留，再与 `inline_threshold`（默认 `256 B`）比较决定走 `inline` 还是 `chunk`。
+- **`paragraph`**：按连续空行（`\n\n+` / `\r\n\r\n+`）切分。
+- **存放 JSON 或无空行长文本的注意点**：
+  - **格式上**：长度 `>= inline_threshold` 的 JSON 会以原始 UTF-8 字节直接落入 `chunks`（无二次转义）；仅 `< 256 B` 走 `inline` 时会在 Manifest 字符串中转义（需要完全避免时可设 `--inline-threshold 0`）。
+  - **粒度上**：JSON 通常缺少空行和 Markdown 标题，在默认策略下整份文件会被视为单个块，局部修改将触发整块重写。在 `textcas-core` 库层开启 `ChunkConfig { max_chunk_bytes: Some(...) }` 后，可对超限单块启用 **FastCDC 2020** 滚动分块并组织为 `tree`（当前 CLI 尚未暴露 `--max-chunk-bytes` 参数）；由于切分属于纯写侧策略，后续也可无破坏性新增 `json` 切分策略而无需更改 Schema 1。
+
+### 6.3 与直接存原始文本的对比及适用边界
+
+| 维度 | 直接存原始文本（全量快照） | TextCAS |
+| --- | --- | --- |
+| **存储去重** | 每次修改全量重存，体积随版本线性增长 | 仅落盘变动块，未改段落支持跨版本、跨文档复用 |
+| **Diff 成本** | 需读取两版全文后再逐行比对，$O(\text{全文})$ | 两阶段 Diff：Stage 1 凭签名跳过未变块/子树（零块 I/O），Stage 2 仅按需加载改动块 |
+| **完整性与审计** | 易静默损坏或被覆写，回滚与溯源需自行实现 | 块与全文全程 SHA-256 校验；版本不可变追加，`restore` 零新块写入并记录 `restored_from` |
+| **并发与治理** | 并发冲突、重复保存与孤儿清理需业务自建 | 内置 `expected_version` 乐观锁、`--skip-unchanged`、按 hash 升序写块防死锁、`(scope_id, hash)` 隔离与 `dry-run` GC |
+| **多端与迁移** | 绑定单一后端结构 | 统一 Schema 1 覆盖 CLI / SQLite / FS / PostgreSQL（支持 Go 同事务落盘）/ WASM，并支持 NDJSON 校验迁移 |
+
+- **适用边界**：对于几 KB 级、低版本数的简单文本，直接存原文更轻；对于需要数据库 `ILIKE` 或全文检索的业务，推荐在业务表保留一份「当前最新明文」服务高频读与检索，将历史版本、审计、Diff 与回滚交给 TextCAS。
+
+### 6.4 CLI Diff 提取能力速查
+
+- **两版本对比**：`textcas diff <doc_id> <old_version> <new_version>`
+- **未落盘草稿零写入预对比**：`textcas diff-draft <doc_id> [--version <N>] (--file <path> | --text <str> | stdin)`
+- **常用参数**：`-U, --context <N>`（上下文行数）、`--inline`（行内词级 / CJK 字符级差异）、`--json`（输出含 `hunks`、`old/new_byte_range`、`old/new_entry_range` 与 `skipped_chunks`/`loaded_chunks` 的结构化 JSON）、`--color never`（便于重定向保存类 Unified Diff 纯文本）。
