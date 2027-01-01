@@ -150,6 +150,14 @@ The Rust `textcas-store/zstd` feature enables `CompressedChunkStore::new(store)`
 - When `skip_if_unchanged = false`, saving identical content still appends a new version (`unchanged = false`).
 - `restore` always appends a new version recording `restored_from = target_version` (subject to `expected_version` validation when provided).
 
+Before returning `unchanged = true`, the service MUST resolve every tree node
+and leaf referenced by the latest stored manifest from storage in the same
+`scope_id`. Incoming data MUST NOT supply or replace any of those bytes.
+The service MUST then verify and reconstruct the stored text (§§3–4) and
+compare its UTF-8 bytes with the incoming text, even if chunk boundaries differ.
+If a reference is missing, verification fails, or the texts differ, the service
+MUST return an error without appending a version.
+
 ### 7.3 Deterministic Chunk Write Ordering (Deadlock Prevention)
 
 - Before writing chunks to storage, the service layer and every `ChunkStore` implementation MUST validate all input chunks against `(hash, size)` and UTF-8 rules, deduplicate them by `hash`, and write them in strictly ascending lexicographical `hash` order.
